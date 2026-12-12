@@ -139,7 +139,7 @@ pub async fn handle_put(req: &mut Request, depot: &mut Depot, res: &mut Response
             "Can't PUT on a directory.",
             format!(
                 "<p>Allowed methods: {}</p>",
-                config.allowed_methods.join(", ")
+                super::allowed_methods(&config)
             ),
         )));
         return;
