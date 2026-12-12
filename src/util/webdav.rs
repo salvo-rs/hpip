@@ -70,15 +70,6 @@ pub enum Depth {
 }
 
 impl Depth {
-    /// Get a depth lower than this one by one, if it exists
-    pub fn lower(self) -> Option<Depth> {
-        match self {
-            Depth::Zero => None,
-            Depth::One => Some(Depth::Zero),
-            Depth::Infinity => Some(Depth::Infinity),
-        }
-    }
-
     /// Parse from a header value string
     pub fn parse(s: &str) -> Option<Depth> {
         match s.trim() {

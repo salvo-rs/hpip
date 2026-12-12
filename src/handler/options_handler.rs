@@ -57,6 +57,12 @@ mod tests {
                     "MOVE",
                 ],
             ),
+            (vec!["-A", "-w"], vec!["POST", "PUT", "DELETE"]),
+            (vec!["-A", "-D"], vec!["POST"]),
+            (
+                vec!["-A", "-w", "-D"],
+                vec!["POST", "PUT", "DELETE", "MKCOL", "MOVE"],
+            ),
             (vec!["-A", "-d"], vec!["POST", "PROPFIND"]),
             (
                 vec!["-A", "-w", "-d"],

@@ -316,18 +316,20 @@ fn write_propfind_output(
     ua: Option<&str>,
     depth: Depth,
 ) -> Result<Vec<u8>, xml::writer::Error> {
-    let props: &[&[XmlName]] = match variant {
-        PropfindVariant::AllProp => {
-            if client_microsoft(ua) {
-                WEBDAV_ALLPROP_PROPERTIES_WINDOWS
-            } else {
-                WEBDAV_ALLPROP_PROPERTIES_NON_WINDOWS
-            }
-        }
+    // Normalize the requested properties once, before visiting any resources.
+    let properties = match variant {
+        PropfindVariant::AllProp if client_microsoft(ua) => WEBDAV_ALLPROP_PROPERTIES_WINDOWS,
+        PropfindVariant::AllProp => WEBDAV_ALLPROP_PROPERTIES_NON_WINDOWS,
         PropfindVariant::PropName => WEBDAV_PROPNAME_PROPERTIES,
         PropfindVariant::Props(_) => &[],
     };
-
+    let props: Vec<_> = match variant {
+        PropfindVariant::Props(custom) => custom.iter().map(|name| name.borrow()).collect(),
+        _ => properties
+            .iter()
+            .flat_map(|group| group.iter().copied())
+            .collect(),
+    };
     let just_names = matches!(variant, PropfindVariant::PropName);
 
     let mut out = initialise_xml_output_with(crate::util::metadata::MetadataBuffer::new(
@@ -344,33 +346,49 @@ fn write_propfind_output(
 
     let meta = path.metadata()?;
 
-    if let PropfindVariant::Props(custom) = variant {
-        write_propfind_response_custom(config, &mut out, url, path, &meta, custom, just_names)?;
-    } else {
-        write_propfind_response(config, &mut out, url, path, &meta, props, just_names)?;
-    }
+    write_propfind_response(config, &mut out, url, path, &meta, &props, just_names)?;
 
-    if meta.is_dir() {
-        let mut url_owned = url.to_string();
-        if let PropfindVariant::Props(custom) = variant {
-            write_propfind_recursive_custom(
-                config,
-                &mut out,
-                &mut url_owned,
-                path,
-                custom,
-                just_names,
-                depth,
-            )?;
-        } else {
-            write_propfind_recursive(
-                config,
-                &mut out,
-                &mut url_owned,
-                path,
-                props,
-                just_names,
-                depth,
+    // The request handler only accepts Depth 0 and 1. Visit direct children
+    // once and let the filesystem resolve each link independently.
+    if meta.is_dir() && depth == Depth::One {
+        let mut href = url.to_string();
+        if !href.ends_with('/') {
+            href.push('/');
+        }
+        let prefix_len = href.len();
+        for entry in crate::util::metadata::directory_entries(path)? {
+            let name = entry.file_name();
+            if is_internal_name(&name) {
+                continue;
+            }
+            let child = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let child = if kind.is_symlink() {
+                if !config.follow_symlinks {
+                    continue;
+                }
+                let Ok(target) = child.canonicalize() else {
+                    continue;
+                };
+                if config.is_symlink_denied(true, &target) {
+                    continue;
+                }
+                target
+            } else {
+                child
+            };
+            let Ok(metadata) = child.metadata() else {
+                continue;
+            };
+            href.truncate(prefix_len);
+            href.extend(percent_encoding::utf8_percent_encode(
+                &name.to_string_lossy(),
+                HREF_SEGMENT,
+            ));
+            write_propfind_response(
+                config, &mut out, &href, &child, &metadata, &props, just_names,
             )?;
         }
     }
@@ -385,7 +403,7 @@ fn write_propfind_response<W: Write>(
     url: &str,
     path: &Path,
     meta: &Metadata,
-    props: &[&[XmlName]],
+    props: &[XmlName],
     just_names: bool,
 ) -> Result<(), xml::writer::Error> {
     out.write(XmlWEvent::start_element("D:response"))?;
@@ -394,253 +412,47 @@ fn write_propfind_response<W: Write>(
     out.write(XmlWEvent::characters(url))?;
     out.write(XmlWEvent::end_element())?;
 
-    let prop_count: usize = props.iter().map(|pp| pp.len()).sum();
-    let mut failed_props = Vec::with_capacity(prop_count);
-
+    let mut missing = Vec::new();
     out.write(XmlWEvent::start_element("D:propstat"))?;
     out.write(XmlWEvent::start_element("D:prop"))?;
-
-    for prop in props.iter().flat_map(|pp| pp.iter()) {
-        let mut write_name = false;
-        if !just_names && !write_prop_value(config, out, path, meta, *prop)? {
-            failed_props.push(*prop);
-            write_name = true;
-        }
-        if just_names || write_name {
-            write_start_prop_element(out, *prop)?;
+    for &prop in props {
+        if just_names {
+            write_start_prop_element(out, prop)?;
             out.write(XmlWEvent::end_element())?;
+        } else if !write_prop_value(config, out, path, meta, prop)? {
+            missing.push(prop);
         }
     }
 
-    out.write(XmlWEvent::end_element())?; // prop
-
-    out.write(XmlWEvent::start_element("D:status"))?;
-    if failed_props.len() >= prop_count {
-        out.write(XmlWEvent::characters("HTTP/1.1 404 Not Found"))?;
-        out.write(XmlWEvent::end_element())?; // status
-        out.write(XmlWEvent::end_element())?; // propstat
-        out.write(XmlWEvent::end_element())?; // response
-        return Ok(());
+    // A missing property belongs only to the 404 propstat. Reuse the open
+    // propstat when all properties are missing so there is no empty 200 group.
+    if missing.len() < props.len() {
+        finish_propstat(out, "HTTP/1.1 200 OK")?;
+        if !missing.is_empty() {
+            out.write(XmlWEvent::start_element("D:propstat"))?;
+            out.write(XmlWEvent::start_element("D:prop"))?;
+        }
     }
-
-    out.write(XmlWEvent::characters("HTTP/1.1 200 OK"))?;
-    out.write(XmlWEvent::end_element())?; // status
-    out.write(XmlWEvent::end_element())?; // propstat
-
-    if !failed_props.is_empty() {
-        out.write(XmlWEvent::start_element("D:propstat"))?;
-        out.write(XmlWEvent::start_element("D:prop"))?;
-        for prop in failed_props {
+    if !missing.is_empty() || props.is_empty() {
+        for prop in missing {
             write_start_prop_element(out, prop)?;
             out.write(XmlWEvent::end_element())?;
         }
-        out.write(XmlWEvent::end_element())?; // prop
-        out.write(XmlWEvent::start_element("D:status"))?;
-        out.write(XmlWEvent::characters("HTTP/1.1 404 Not Found"))?;
-        out.write(XmlWEvent::end_element())?; // status
-        out.write(XmlWEvent::end_element())?; // propstat
+        finish_propstat(out, "HTTP/1.1 404 Not Found")?;
     }
-
     out.write(XmlWEvent::end_element())?; // response
     Ok(())
 }
 
-fn write_propfind_response_custom<W: Write>(
-    config: &AppConfig,
+fn finish_propstat<W: Write>(
     out: &mut XmlWriter<W>,
-    url: &str,
-    path: &Path,
-    meta: &Metadata,
-    props: &[OwnedXmlName],
-    just_names: bool,
+    status: &str,
 ) -> Result<(), xml::writer::Error> {
-    out.write(XmlWEvent::start_element("D:response"))?;
-
-    out.write(XmlWEvent::start_element("D:href"))?;
-    out.write(XmlWEvent::characters(url))?;
-    out.write(XmlWEvent::end_element())?;
-
-    let mut failed_props = Vec::with_capacity(props.len());
-
-    out.write(XmlWEvent::start_element("D:propstat"))?;
-    out.write(XmlWEvent::start_element("D:prop"))?;
-
-    for prop in props {
-        let name = prop.borrow();
-        let mut write_name = false;
-        if !just_names && !write_prop_value(config, out, path, meta, name)? {
-            failed_props.push(name);
-            write_name = true;
-        }
-        if just_names || write_name {
-            write_start_prop_element(out, name)?;
-            out.write(XmlWEvent::end_element())?;
-        }
-    }
-
     out.write(XmlWEvent::end_element())?; // prop
     out.write(XmlWEvent::start_element("D:status"))?;
-
-    if failed_props.len() >= props.len() {
-        out.write(XmlWEvent::characters("HTTP/1.1 404 Not Found"))?;
-        out.write(XmlWEvent::end_element())?; // status
-        out.write(XmlWEvent::end_element())?; // propstat
-        out.write(XmlWEvent::end_element())?; // response
-        return Ok(());
-    }
-
-    out.write(XmlWEvent::characters("HTTP/1.1 200 OK"))?;
+    out.write(XmlWEvent::characters(status))?;
     out.write(XmlWEvent::end_element())?; // status
-    out.write(XmlWEvent::end_element())?; // propstat
-
-    if !failed_props.is_empty() {
-        out.write(XmlWEvent::start_element("D:propstat"))?;
-        out.write(XmlWEvent::start_element("D:prop"))?;
-        for prop in failed_props {
-            write_start_prop_element(out, prop)?;
-            out.write(XmlWEvent::end_element())?;
-        }
-        out.write(XmlWEvent::end_element())?; // prop
-        out.write(XmlWEvent::start_element("D:status"))?;
-        out.write(XmlWEvent::characters("HTTP/1.1 404 Not Found"))?;
-        out.write(XmlWEvent::end_element())?; // status
-        out.write(XmlWEvent::end_element())?; // propstat
-    }
-
-    out.write(XmlWEvent::end_element())?; // response
-    Ok(())
-}
-
-fn write_propfind_recursive<W: Write>(
-    config: &AppConfig,
-    out: &mut XmlWriter<W>,
-    root_url: &mut String,
-    root_path: &Path,
-    props: &[&[XmlName]],
-    just_names: bool,
-    depth: Depth,
-) -> Result<(), xml::writer::Error> {
-    if !root_url.ends_with('/') {
-        root_url.push('/');
-    }
-    let root_url_orig_len = root_url.len();
-    let mut links_left = MAX_SYMLINKS;
-
-    if let Some(next_depth) = depth.lower() {
-        let entries = crate::util::metadata::directory_entries(root_path)?;
-        for f in entries {
-            if is_internal_name(&f.file_name()) {
-                continue;
-            }
-            root_url.truncate(root_url_orig_len);
-            root_url.push_str(
-                &percent_encoding::utf8_percent_encode(
-                    &f.file_name().to_string_lossy(),
-                    HREF_SEGMENT,
-                )
-                .to_string(),
-            );
-
-            let mut path = f.path();
-            let mut symlink = false;
-            while let Ok(newlink) = path.read_link() {
-                symlink = true;
-                if links_left != 0 {
-                    if newlink.is_absolute() {
-                        path = newlink;
-                    } else {
-                        path.pop();
-                        path.push(newlink);
-                    }
-                    links_left -= 1;
-                } else {
-                    break;
-                }
-            }
-
-            if path.exists() && !config.is_symlink_denied(symlink, &path) {
-                let metadata = match path.metadata() {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                write_propfind_response(
-                    config, out, root_url, &path, &metadata, props, just_names,
-                )?;
-                if metadata.is_dir() {
-                    write_propfind_recursive(
-                        config, out, root_url, &path, props, just_names, next_depth,
-                    )?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn write_propfind_recursive_custom<W: Write>(
-    config: &AppConfig,
-    out: &mut XmlWriter<W>,
-    root_url: &mut String,
-    root_path: &Path,
-    props: &[OwnedXmlName],
-    just_names: bool,
-    depth: Depth,
-) -> Result<(), xml::writer::Error> {
-    if !root_url.ends_with('/') {
-        root_url.push('/');
-    }
-    let root_url_orig_len = root_url.len();
-    let mut links_left = MAX_SYMLINKS;
-
-    if let Some(next_depth) = depth.lower() {
-        let entries = crate::util::metadata::directory_entries(root_path)?;
-        for f in entries {
-            if is_internal_name(&f.file_name()) {
-                continue;
-            }
-            root_url.truncate(root_url_orig_len);
-            root_url.push_str(
-                &percent_encoding::utf8_percent_encode(
-                    &f.file_name().to_string_lossy(),
-                    HREF_SEGMENT,
-                )
-                .to_string(),
-            );
-
-            let mut path = f.path();
-            let mut symlink = false;
-            while let Ok(newlink) = path.read_link() {
-                symlink = true;
-                if links_left != 0 {
-                    if newlink.is_absolute() {
-                        path = newlink;
-                    } else {
-                        path.pop();
-                        path.push(newlink);
-                    }
-                    links_left -= 1;
-                } else {
-                    break;
-                }
-            }
-
-            if path.exists() && !config.is_symlink_denied(symlink, &path) {
-                let metadata = match path.metadata() {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                write_propfind_response_custom(
-                    config, out, root_url, &path, &metadata, props, just_names,
-                )?;
-                if metadata.is_dir() {
-                    write_propfind_recursive_custom(
-                        config, out, root_url, &path, props, just_names, next_depth,
-                    )?;
-                }
-            }
-        }
-    }
-    Ok(())
+    out.write(XmlWEvent::end_element()) // propstat
 }
 
 fn write_prop_value<W: Write>(
@@ -2420,6 +2232,34 @@ mod href_tests {
     use crate::test_support::{TestDir, config};
 
     #[tokio::test]
+    async fn each_requested_property_appears_only_under_its_own_status() {
+        let directory = TestDir::new();
+        let service = Service::new(crate::build_router(config(directory.path(), &["-d"])));
+        for (props, success) in [
+            ("<D:getcontentlength/><D:unknown/>", true),
+            ("<D:unknown/>", false),
+        ] {
+            let mut response =
+                RequestBuilder::new("http://localhost/", "PROPFIND".parse().unwrap())
+                    .add_header("Depth", "0", true)
+                    .body(format!(
+                        r#"<D:propfind xmlns:D="DAV:"><D:prop>{props}</D:prop></D:propfind>"#
+                    ))
+                    .send(&service)
+                    .await;
+            let xml = response.take_string().await.unwrap();
+            assert_eq!(xml.matches("<D:unknown").count(), 1, "{xml}");
+            assert_eq!(xml.contains("200 OK"), success, "{xml}");
+            let failed = xml.rsplit_once("<D:propstat>").unwrap().1;
+            assert!(
+                failed.contains("<D:unknown") && failed.contains("404 Not Found"),
+                "{xml}"
+            );
+            assert!(!failed.contains("getcontentlength"));
+        }
+    }
+
+    #[tokio::test]
     async fn collection_hrefs_round_trip_encoded_names_without_queries() {
         let directory = TestDir::new();
         let parent = directory.path().join("space % directory");
@@ -2437,6 +2277,7 @@ mod href_tests {
         let service = Service::new(crate::build_router(config(directory.path(), &["-d"])));
         for body in [
             "",
+            r#"<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#,
             r#"<D:propfind xmlns:D="DAV:"><D:prop><D:getcontentlength/></D:prop></D:propfind>"#,
         ] {
             let mut response = RequestBuilder::new(
