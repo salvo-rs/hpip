@@ -66,8 +66,6 @@ pub struct AppConfig {
     pub encoded_prune: Option<u64>,
     pub prune_interval: u64,
     pub last_prune: AtomicU64,
-
-    pub allowed_methods: Vec<String>,
 }
 
 impl AppConfig {
@@ -108,30 +106,6 @@ impl AppConfig {
             } else {
                 path_auth_data.insert(path.to_string(), creds);
             }
-        }
-
-        let mut allowed_methods = vec!["OPTIONS", "GET", "HEAD"]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>();
-
-        if opts.archives {
-            allowed_methods.push("POST".into());
-        }
-
-        if opts.allow_writes {
-            allowed_methods.push("PUT".into());
-            allowed_methods.push("DELETE".into());
-        }
-
-        if opts.webdav == WebDavLevel::All {
-            allowed_methods.push("PROPFIND".into());
-            if opts.allow_writes {
-                allowed_methods.extend(["PROPPATCH", "MKCOL", "COPY", "MOVE"].map(String::from));
-            }
-        } else if opts.webdav == WebDavLevel::MkColMoveOnly && opts.allow_writes {
-            allowed_methods.push("MKCOL".into());
-            allowed_methods.push("MOVE".into());
         }
 
         AppConfig {
@@ -184,7 +158,6 @@ impl AppConfig {
             mime_type_overrides: opts.mime_type_overrides.clone(),
             additional_headers: opts.additional_headers.clone(),
             request_bandwidth: opts.request_bandwidth,
-            allowed_methods,
         }
     }
 

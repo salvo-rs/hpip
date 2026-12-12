@@ -281,54 +281,6 @@ fn build_router(config: Arc<AppConfig>) -> Router {
 
     let webdav_level = config.webdav;
 
-    // Build a function that adds common method handlers to a router
-    fn add_methods(router: Router, webdav_level: options::WebDavLevel) -> Router {
-        let mut r = router
-            .get(handler::get::handle_get)
-            .head(handler::head::handle_head)
-            .put(handler::put::handle_put)
-            .delete(handler::delete::handle_delete)
-            .post(handler::archive::handle_post_archive)
-            .options(handler::options_handler::handle_options);
-
-        // WebDAV methods via custom filter
-        if webdav_level == options::WebDavLevel::All {
-            r = r
-                .push(
-                    Router::new()
-                        .filter_fn(|req, _| req.method().as_str() == "PROPFIND")
-                        .goal(handler::webdav::handle_propfind),
-                )
-                .push(
-                    Router::new()
-                        .filter_fn(|req, _| req.method().as_str() == "PROPPATCH")
-                        .goal(handler::webdav::handle_proppatch),
-                );
-        }
-        if webdav_level >= options::WebDavLevel::MkColMoveOnly {
-            r = r
-                .push(
-                    Router::new()
-                        .filter_fn(|req, _| req.method().as_str() == "MKCOL")
-                        .goal(handler::webdav::handle_mkcol),
-                )
-                .push(
-                    Router::new()
-                        .filter_fn(|req, _| req.method().as_str() == "MOVE")
-                        .goal(handler::webdav::handle_move),
-                );
-        }
-        if webdav_level == options::WebDavLevel::All {
-            r = r.push(
-                Router::new()
-                    .filter_fn(|req, _| req.method().as_str() == "COPY")
-                    .goal(handler::webdav::handle_copy),
-            );
-        }
-
-        r
-    }
-
     let mut router = Router::new()
         .hoop(inject)
         .hoop(hoops::logging::LoggingHoop)
@@ -339,9 +291,9 @@ fn build_router(config: Arc<AppConfig>) -> Router {
         router = router.hoop(DavHeaderHoop);
     }
 
-    router = router.push(add_methods(Router::with_path("{**rest}"), webdav_level));
+    router = router.push(handler::add_methods(Router::with_path("{**rest}"), &config));
 
-    add_methods(router, webdav_level)
+    handler::add_methods(router, &config)
 }
 
 /// Hoop to add the DAV: 1 header to all responses

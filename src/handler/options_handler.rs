@@ -6,7 +6,7 @@ use crate::config::AppConfig;
 use crate::util::USER_AGENT;
 
 #[handler]
-pub async fn handle_options(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+pub async fn describe_methods(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let config = depot.get_typed::<Arc<AppConfig>>().unwrap().clone();
 
     if let Some(resp) = crate::hoops::auth::check_auth(req, &config) {
@@ -14,15 +14,18 @@ pub async fn handle_options(req: &mut Request, depot: &mut Depot, res: &mut Resp
         return;
     }
 
-    let remote = req.remote_addr().to_string();
-    crate::config::log_msg(config.log, &format!("{} asked for OPTIONS", remote));
-
-    res.status_code(StatusCode::NO_CONTENT);
+    if req.method() == salvo::http::Method::OPTIONS {
+        let remote = req.remote_addr().to_string();
+        crate::config::log_msg(config.log, &format!("{} asked for OPTIONS", remote));
+        res.status_code(StatusCode::NO_CONTENT);
+    } else {
+        res.status_code(StatusCode::METHOD_NOT_ALLOWED);
+    }
     res.headers_mut()
         .insert(salvo::http::header::SERVER, USER_AGENT.parse().unwrap());
     res.headers_mut().insert(
         salvo::http::header::ALLOW,
-        config.allowed_methods.join(", ").parse().unwrap(),
+        super::allowed_methods(&config).parse().unwrap(),
     );
 }
 
@@ -34,6 +37,49 @@ mod tests {
 
     use super::*;
     use crate::test_support::{TestDir, config};
+
+    #[tokio::test]
+    async fn disabled_routes_return_the_same_allow_header_as_options() {
+        let directory = TestDir::new();
+        for dav in [None, Some("-D"), Some("-d")] {
+            for write in [None, Some("-w")] {
+                for archive in [None, Some("-A")] {
+                    let flags: Vec<_> = [dav, write, archive].into_iter().flatten().collect();
+                    let service =
+                        Service::new(crate::build_router(config(directory.path(), &flags)));
+                    for url in ["http://localhost/", "http://localhost/file"] {
+                        let options = RequestBuilder::new(url, salvo::http::Method::OPTIONS)
+                            .send(&service)
+                            .await;
+                        let allow = &options.headers()["allow"];
+                        for verb in [
+                            "POST",
+                            "PUT",
+                            "DELETE",
+                            "PROPFIND",
+                            "PROPPATCH",
+                            "MKCOL",
+                            "COPY",
+                            "MOVE",
+                        ] {
+                            if allow.to_str().unwrap().split(", ").any(|name| name == verb) {
+                                continue;
+                            }
+                            let response = RequestBuilder::new(url, verb.parse().unwrap())
+                                .send(&service)
+                                .await;
+                            assert_eq!(
+                                response.status_code,
+                                Some(StatusCode::METHOD_NOT_ALLOWED),
+                                "{flags:?} {verb} {url}"
+                            );
+                            assert_eq!(&response.headers()["allow"], allow);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn options_advertises_exactly_the_configured_capabilities_once() {
