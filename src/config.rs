@@ -627,13 +627,13 @@ pub fn log_msg(log: (bool, bool, bool), msg: &str) {
             if log.1 {
                 print!(
                     "{} ",
-                    format!("[{}]", chrono::Local::now().format("%F %T")).cyan()
+                    format!("[{}]", crate::util::time::now_local_formatted()).cyan()
                 );
             }
             println!("{}", msg);
         } else {
             if log.1 {
-                print!("[{}] ", chrono::Local::now().format("%F %T"));
+                print!("[{}] ", crate::util::time::now_local_formatted());
             }
             println!("{}", msg);
         }

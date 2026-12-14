@@ -872,15 +872,13 @@ fn write_zip_body<W: ArchiveOutput>(path: &Path, allow_encoding: bool, output: W
             .and_then(|mtime| mtime.duration_since(SystemTime::UNIX_EPOCH).ok())
             .and_then(|mdur| {
                 let secs = mdur.as_secs();
-                let tm = chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)?;
-                let naive = tm.naive_utc();
-                // Convert to zip DateTime manually via (date, time) u16 pair
-                let year = naive.format("%Y").to_string().parse::<u16>().ok()?;
-                let month = naive.format("%-m").to_string().parse::<u16>().ok()?;
-                let day = naive.format("%-d").to_string().parse::<u16>().ok()?;
-                let hour = naive.format("%-H").to_string().parse::<u16>().ok()?;
-                let min = naive.format("%-M").to_string().parse::<u16>().ok()?;
-                let sec = naive.format("%-S").to_string().parse::<u16>().ok()?;
+                let tm = ::time::OffsetDateTime::from_unix_timestamp(secs as i64).ok()?;
+                let year = u16::try_from(tm.year()).ok()?;
+                let month = u16::from(u8::from(tm.month()));
+                let day = u16::from(tm.day());
+                let hour = u16::from(tm.hour());
+                let min = u16::from(tm.minute());
+                let sec = u16::from(tm.second());
                 let date_part = ((year.saturating_sub(1980)) << 9) | (month << 5) | day;
                 let time_part = (hour << 11) | (min << 5) | (sec / 2);
                 zip::DateTime::try_from((date_part, time_part)).ok()
@@ -1106,7 +1104,7 @@ mod streaming_tests {
         }
         impl Write for ReboundOutput {
             fn write(&mut self, bytes: &[u8]) -> IoResult<usize> {
-                self.bytes.write(bytes)
+                Write::write(&mut self.bytes, bytes)
             }
             fn flush(&mut self) -> IoResult<()> {
                 Ok(())
@@ -1238,7 +1236,7 @@ mod streaming_tests {
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                self.0.write(bytes)
+                Write::write(&mut self.0, bytes)
             }
             fn flush(&mut self) -> IoResult<()> {
                 self.0.flush()

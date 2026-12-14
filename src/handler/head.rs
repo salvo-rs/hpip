@@ -119,9 +119,7 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
     }
     res.headers_mut().insert(
         "last-modified",
-        file_time_modified(&metadata)
-            .format("%a, %d %b %Y %T GMT")
-            .to_string()
+        format_http_date(file_time_modified(&metadata))
             .parse()
             .unwrap(),
     );

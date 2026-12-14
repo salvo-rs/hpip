@@ -215,10 +215,14 @@ fn copy_symlink(from: &Path, to: &Path) -> IoResult<()> {
 
 /// Parse a Win32 time string to ms since epoch
 pub fn win32time(t: &str) -> Option<u64> {
-    let tm = chrono::DateTime::parse_from_rfc2822(t)
-        .or_else(|_| chrono::DateTime::parse_from_rfc3339(t))
+    use time::OffsetDateTime;
+    use time::format_description::well_known::{Rfc2822, Rfc3339};
+
+    let tm = OffsetDateTime::parse(t, &Rfc2822)
+        .or_else(|_| OffsetDateTime::parse(t, &Rfc3339))
         .ok()?;
-    tm.timestamp_millis().try_into().ok()
+    let millis = tm.unix_timestamp_nanos() / 1_000_000;
+    u64::try_from(millis).ok()
 }
 
 #[cfg(test)]

@@ -42,7 +42,7 @@ fn get_raw_fs_metadata(path: &std::path::Path) -> RawFileData {
     RawFileData {
         mime_type,
         name,
-        last_modified: modified.to_rfc3339(),
+        last_modified: format_rfc3339(modified),
         size,
         is_file: true,
     }
@@ -207,7 +207,7 @@ fn raw_fs_dir(
                 RawFileData {
                     mime_type: "text/directory".to_string(),
                     name: f.file_name().to_string_lossy().into_owned(),
-                    last_modified: file_time_modified_p(&path).to_rfc3339(),
+                    last_modified: format_rfc3339(file_time_modified_p(&path)),
                     size: 0,
                     is_file: false,
                 }

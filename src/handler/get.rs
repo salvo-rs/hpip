@@ -375,11 +375,7 @@ async fn serve_open_file(
             .insert(salvo::http::header::ETAG, response_etag.parse().unwrap());
         res.headers_mut().insert(
             salvo::http::header::LAST_MODIFIED,
-            modified
-                .format("%a, %d %b %Y %T GMT")
-                .to_string()
-                .parse()
-                .unwrap(),
+            format_http_date(modified).parse().unwrap(),
         );
         res.headers_mut()
             .insert(salvo::http::header::ACCEPT_RANGES, "bytes".parse().unwrap());
@@ -425,11 +421,7 @@ async fn serve_open_file(
     );
     res.headers_mut().insert(
         salvo::http::header::LAST_MODIFIED,
-        modified
-            .format("%a, %d %b %Y %T GMT")
-            .to_string()
-            .parse()
-            .unwrap(),
+        format_http_date(modified).parse().unwrap(),
     );
     res.headers_mut()
         .insert(salvo::http::header::ACCEPT_RANGES, "bytes".parse().unwrap());
@@ -720,11 +712,7 @@ async fn handle_get_file_range(
     );
     res.headers_mut().insert(
         salvo::http::header::LAST_MODIFIED,
-        modified
-            .format("%a, %d %b %Y %T GMT")
-            .to_string()
-            .parse()
-            .unwrap(),
+        format_http_date(modified).parse().unwrap(),
     );
     res.headers_mut()
         .insert(salvo::http::header::ACCEPT_RANGES, "bytes".parse().unwrap());
@@ -870,8 +858,8 @@ fn handle_dir_listing(
                 unsafe { std::str::from_utf8_unchecked(parentpath) },
                 unsafe { std::str::from_utf8_unchecked(parentpath) },
                 unsafe { std::str::from_utf8_unchecked(parentpath) },
-                modified.timestamp_millis(),
-                modified.format("%F %T"),
+                timestamp_millis(modified),
+                format_datetime(modified),
                 unsafe { std::str::from_utf8_unchecked(parentpath) },
                 unsafe { std::str::from_utf8_unchecked(parentpath) },
             );
@@ -1061,8 +1049,8 @@ fn directory_listing_rows(
             if is_file { "" } else { "/" },
             relpath_escaped,
             escaped_fname,
-            modified.timestamp_millis(),
-            modified.format("%F %T"),
+            timestamp_millis(modified),
+            format_datetime(modified),
             relpath_escaped,
             escaped_fname,
             size_display,

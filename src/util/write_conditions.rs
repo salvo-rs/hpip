@@ -2,8 +2,8 @@ use std::fs::Metadata;
 use std::io;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use salvo::prelude::*;
+use time::OffsetDateTime;
 
 use super::entity_tag::{EntityTagList, request_tag_field};
 use super::http_date::request_date;
@@ -101,7 +101,7 @@ mod mutation_grant_tests {
 pub(crate) struct WriteConditions {
     pub(crate) if_match: Option<String>,
     pub(crate) if_none_match: Option<String>,
-    pub(crate) if_unmodified_since: Option<DateTime<Utc>>,
+    pub(crate) if_unmodified_since: Option<OffsetDateTime>,
 }
 
 impl WriteConditions {
@@ -145,8 +145,8 @@ impl WriteConditions {
         if self.if_match.is_none()
             && let (Some(date), Some((metadata, _))) = (&self.if_unmodified_since, current)
         {
-            let modified: DateTime<Utc> = metadata.modified()?.into();
-            return Ok(modified.timestamp() <= date.timestamp());
+            let modified = OffsetDateTime::from(metadata.modified()?);
+            return Ok(modified.unix_timestamp() <= date.unix_timestamp());
         }
         Ok(true)
     }

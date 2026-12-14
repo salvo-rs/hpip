@@ -1,7 +1,7 @@
 [package]
 name = "hpip"
 description = "An asynchronous HTTP file server with WebDAV, TLS, authentication, and compression"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -10,14 +10,14 @@ homepage = "https://github.com/salvo-rs/hpip"
 build = "build.rs"
 
 [dependencies]
-salvo = { version = "1", default-features = false, features = ["server", "server-handle", "http1", "http2", "fix-http1-request-uri", "rustls", "aws-lc-rs"] }
+salvo = { version = "2.0.0-rc.2", default-features = false, features = ["server", "server-handle", "http1", "http2", "fix-http1-request-uri", "rustls", "aws-lc-rs"] }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 blake3 = "1"
 flate2 = "1"
-chrono = "0.4"
+time = { version = "0.3", features = ["formatting", "parsing", "local-offset", "macros"] }
 mime_guess = "2"
 mime = "0.3"
 percent-encoding = "2"
@@ -49,7 +49,7 @@ libc = "0.2"
 base64 = "0.23"
 
 [dev-dependencies]
-salvo = { version = "1", default-features = false, features = ["test"] }
+salvo = { version = "2.0.0-rc.2", default-features = false, features = ["test"] }
 
 [[bin]]
 name = "hpip"
