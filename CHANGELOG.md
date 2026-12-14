@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.3
+
+### Dependencies and HTTP behavior
+
+- Update `salvo` to `2.0.0-rc.2`.
+- Build method routes and `Allow` headers from one unified capability table. (#154)
+- Share finite-depth `PROPFIND` traversal and separate missing properties. (#153)
+- Update `zip` (`9.4.2`), `mime` (`0.3.18`), and `flate2` (`1.1.11`). (#149, #150, #151)
+
+Previous release: [0.2.2](https://github.com/salvo-rs/hpip/releases/tag/v0.2.2).
+
 ## 0.2.2
 
 ### Reliability and HTTP behavior
