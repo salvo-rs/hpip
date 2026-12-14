@@ -469,7 +469,9 @@ fn write_prop_value<W: Write>(
                     WEBDAV_XML_NAMESPACE_DAV.0,
                     "creationdate",
                 )))?;
-                out.write(XmlWEvent::characters(&file_time_created(meta).to_rfc3339()))?;
+                out.write(XmlWEvent::characters(&format_rfc3339(file_time_created(
+                    meta,
+                ))))?;
             }
             "getcontentlength" => {
                 out.write(XmlWEvent::start_element((
@@ -493,9 +495,9 @@ fn write_prop_value<W: Write>(
                     WEBDAV_XML_NAMESPACE_DAV.0,
                     "getlastmodified",
                 )))?;
-                out.write(XmlWEvent::characters(
-                    &file_time_modified(meta).to_rfc3339(),
-                ))?;
+                out.write(XmlWEvent::characters(&format_rfc3339(file_time_modified(
+                    meta,
+                ))))?;
             }
             "resourcetype" => {
                 out.write(XmlWEvent::start_element((
@@ -519,7 +521,9 @@ fn write_prop_value<W: Write>(
                     WEBDAV_XML_NAMESPACE_MICROSOFT.0,
                     "Win32CreationTime",
                 )))?;
-                out.write(XmlWEvent::characters(&file_time_created(meta).to_rfc3339()))?;
+                out.write(XmlWEvent::characters(&format_rfc3339(file_time_created(
+                    meta,
+                ))))?;
             }
             "Win32FileAttributes" => {
                 out.write(XmlWEvent::start_element((
@@ -536,18 +540,18 @@ fn write_prop_value<W: Write>(
                     WEBDAV_XML_NAMESPACE_MICROSOFT.0,
                     "Win32LastAccessTime",
                 )))?;
-                out.write(XmlWEvent::characters(
-                    &file_time_accessed(meta).to_rfc3339(),
-                ))?;
+                out.write(XmlWEvent::characters(&format_rfc3339(file_time_accessed(
+                    meta,
+                ))))?;
             }
             "Win32LastModifiedTime" => {
                 out.write(XmlWEvent::start_element((
                     WEBDAV_XML_NAMESPACE_MICROSOFT.0,
                     "Win32LastModifiedTime",
                 )))?;
-                out.write(XmlWEvent::characters(
-                    &file_time_modified(meta).to_rfc3339(),
-                ))?;
+                out.write(XmlWEvent::characters(&format_rfc3339(file_time_modified(
+                    meta,
+                ))))?;
             }
             _ => return Ok(false),
         }

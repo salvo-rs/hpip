@@ -1,5 +1,6 @@
-use chrono::{DateTime, Utc};
 use salvo::prelude::*;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc2822;
 
 use crate::util::entity_tag::{EntityTagList, request_tag_field};
 use crate::util::http_date::request_date;
@@ -10,7 +11,7 @@ pub fn preconditions(
     req: &Request,
     res: &mut Response,
     etag: Option<&str>,
-    modified: DateTime<Utc>,
+    modified: OffsetDateTime,
 ) -> bool {
     evaluate_preconditions(req, res, etag, Some(modified))
 }
@@ -38,7 +39,7 @@ fn evaluate_preconditions(
     req: &Request,
     res: &mut Response,
     etag: Option<&str>,
-    modified: Option<DateTime<Utc>>,
+    modified: Option<OffsetDateTime>,
 ) -> bool {
     let matches_tag_field = |value: &str, weak| {
         match EntityTagList::parse(value) {
@@ -54,7 +55,7 @@ fn evaluate_preconditions(
         Err(_) => true,
         Ok(None) => modified.is_some_and(|modified| {
             request_date(req, "if-unmodified-since")
-                .is_some_and(|date| modified.timestamp() > date.timestamp())
+                .is_some_and(|date| modified.unix_timestamp() > date.unix_timestamp())
         }),
     };
     let matches = match request_tag_field(req, "if-none-match") {
@@ -62,7 +63,7 @@ fn evaluate_preconditions(
         Err(_) => false,
         Ok(None) => modified.is_some_and(|modified| {
             request_date(req, "if-modified-since")
-                .is_some_and(|since| modified.timestamp() <= since.timestamp())
+                .is_some_and(|since| modified.unix_timestamp() <= since.unix_timestamp())
         }),
     };
     if failed || matches {
@@ -79,9 +80,7 @@ fn evaluate_preconditions(
         if let Some(modified) = modified {
             res.headers_mut().insert(
                 "last-modified",
-                modified
-                    .format("%a, %d %b %Y %T GMT")
-                    .to_string()
+                crate::util::time::format_http_date(modified)
                     .parse()
                     .unwrap(),
             );
@@ -97,7 +96,7 @@ fn evaluate_preconditions(
     failed || matches
 }
 
-pub fn range_matches(req: &Request, etag: &str, modified: DateTime<Utc>) -> bool {
+pub fn range_matches(req: &Request, etag: &str, modified: OffsetDateTime) -> bool {
     let Some(value) = req.headers().get("if-range") else {
         return true;
     };
@@ -107,7 +106,8 @@ pub fn range_matches(req: &Request, etag: &str, modified: DateTime<Utc>) -> bool
     if value.starts_with('"') {
         return value == etag;
     }
-    DateTime::parse_from_rfc2822(value).is_ok_and(|date| modified.timestamp() == date.timestamp())
+    OffsetDateTime::parse(value, &Rfc2822)
+        .is_ok_and(|date| modified.unix_timestamp() == date.unix_timestamp())
 }
 
 #[cfg(test)]
