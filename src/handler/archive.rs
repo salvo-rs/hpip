@@ -144,7 +144,7 @@ pub async fn handle_post_archive(req: &mut Request, depot: &mut Depot, res: &mut
         }
     };
 
-    serve_archive(req, res, &config, at).await;
+    serve_archive(req, res, &config, at, at.default_mime()).await;
 }
 
 #[cfg(test)]
@@ -321,21 +321,12 @@ mod post_content_type_tests {
     }
 }
 
-/// Serve an archive from a GET request with Accept header
-pub async fn serve_archive_from_get(
+pub(super) async fn serve_archive(
     req: &Request,
     res: &mut Response,
     config: &Arc<AppConfig>,
     archive_type: ArchiveType,
-) {
-    serve_archive(req, res, config, archive_type).await;
-}
-
-async fn serve_archive(
-    req: &Request,
-    res: &mut Response,
-    config: &Arc<AppConfig>,
-    archive_type: ArchiveType,
+    media: &'static str,
 ) {
     if let Some(response) =
         crate::hoops::auth::check_tree_auth_async(req, config, req.uri().path()).await
@@ -399,10 +390,8 @@ async fn serve_archive(
     };
 
     res.status_code(StatusCode::OK);
-    res.headers_mut().insert(
-        salvo::http::header::CONTENT_TYPE,
-        archive_type.default_mime().parse().unwrap(),
-    );
+    res.headers_mut()
+        .insert(salvo::http::header::CONTENT_TYPE, media.parse().unwrap());
     res.headers_mut().insert(
         salvo::http::header::CONTENT_DISPOSITION,
         format!("attachment; filename=\"{}\"", attachment)

@@ -176,7 +176,7 @@ fn select_head_snapshot(
         crate::http_cache::unversioned_preconditions(req, &mut res);
         return Err(Box::new(res));
     }
-    if let super::representation::Representation::Archive(kind) = representation {
+    if let super::representation::Representation::Archive(_, media) = representation {
         // Descendant-policy walks keep their existing general-worker admission,
         // but run inline in this snapshot instead of nesting a blocking job.
         let _authorization = if config.path_auth_data.is_empty() {
@@ -201,7 +201,7 @@ fn select_head_snapshot(
         }
         res.status_code(StatusCode::OK);
         res.headers_mut()
-            .insert("content-type", kind.default_mime().parse().unwrap());
+            .insert("content-type", media.parse().unwrap());
         crate::http_cache::unversioned_preconditions(req, &mut res);
         return Err(Box::new(res));
     }

@@ -14,7 +14,7 @@ use crate::util::*;
 enum GetSnapshot {
     Response(Response),
     Json,
-    Archive(super::archive::ArchiveType),
+    Archive(super::archive::ArchiveType, &'static str),
     File(super::read_snapshot::OpenedFile),
     Directory,
 }
@@ -35,8 +35,8 @@ pub async fn handle_get(req: &mut Request, depot: &mut Depot, res: &mut Response
             super::rfsapi::handle_rfsapi_inner(req, res, &config).await;
             crate::http_cache::unversioned_preconditions(req, res);
         }
-        GetSnapshot::Archive(kind) => {
-            super::archive::serve_archive_from_get(req, res, &config, kind).await;
+        GetSnapshot::Archive(kind, media) => {
+            super::archive::serve_archive(req, res, &config, kind, media).await;
         }
         GetSnapshot::File(opened) => {
             serve_open_file(
@@ -95,7 +95,9 @@ fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapsho
     }
     match super::representation::select(req, config, &path) {
         super::representation::Representation::Json => return GetSnapshot::Json,
-        super::representation::Representation::Archive(kind) => return GetSnapshot::Archive(kind),
+        super::representation::Representation::Archive(kind, media) => {
+            return GetSnapshot::Archive(kind, media);
+        }
         super::representation::Representation::NotAcceptable => {
             res.status_code(StatusCode::NOT_ACCEPTABLE);
             return GetSnapshot::Response(res);
@@ -877,6 +879,9 @@ fn handle_dir_listing(
             return;
         }
     };
+    let entries = snapshot_listing(config, entries);
+    // No filesystem access during sorting, rendering or compression.
+    drop(guard);
     let rows = match directory_listing_rows(
         config,
         entries,
@@ -890,8 +895,6 @@ fn handle_dir_listing(
             return;
         }
     };
-    // All path-based reads are complete; rendering and compression need no namespace lock.
-    drop(guard);
     let list_f = |out: &mut Vec<u8>| out.extend_from_slice(&rows);
 
     let body = directory_listing_html(
@@ -979,15 +982,18 @@ fn handle_dir_listing(
     }
 }
 
-fn directory_listing_rows(
-    config: &AppConfig,
-    entries: Vec<std::fs::DirEntry>,
-    relpath_escaped: &str,
-    show_file_management_controls: bool,
-    maximum: usize,
-) -> std::io::Result<Vec<u8>> {
-    let mut out = crate::util::metadata::MetadataBuffer::new(maximum);
-    let mut list: Vec<_> = entries
+struct ListingEntry {
+    is_file: bool,
+    name: String,
+    len: u64,
+    modified: ::time::OffsetDateTime,
+    icon: &'static str,
+}
+
+// Icon and length detection can read file contents or device metadata.
+// Capture both while the namespace guard still protects the paths.
+fn snapshot_listing(config: &AppConfig, entries: Vec<std::fs::DirEntry>) -> Vec<ListingEntry> {
+    entries
         .into_iter()
         .filter_map(|entry| {
             let path = entry.path();
@@ -995,19 +1001,36 @@ fn directory_listing_rows(
             if is_internal_name(&name) || config.is_symlink_denied(is_symlink(&path), &path) {
                 return None;
             }
-            // Each entry is inspected once, never inside the sort comparator.
             let metadata = path.metadata().ok()?;
             let is_file = is_actually_file(&metadata.file_type(), &path);
-            let name = name.to_string_lossy().into_owned();
-            Some((is_file, name.to_lowercase(), name, path, metadata))
+            Some(ListingEntry {
+                is_file,
+                name: name.to_string_lossy().into_owned(),
+                len: file_length(&metadata, &path),
+                modified: file_time_modified(&metadata),
+                icon: file_icon_suffix(&path, is_file),
+            })
         })
-        .collect();
-    list.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
+        .collect()
+}
 
-    for (is_file, _, fname, path, fmeta) in list {
-        let len = file_length(&fmeta, &path);
-        let modified = file_time_modified(&fmeta);
-
+fn directory_listing_rows(
+    config: &AppConfig,
+    mut entries: Vec<ListingEntry>,
+    relpath_escaped: &str,
+    show_file_management_controls: bool,
+    maximum: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = crate::util::metadata::MetadataBuffer::new(maximum);
+    entries.sort_by_cached_key(|entry| (entry.is_file, entry.name.to_lowercase()));
+    for ListingEntry {
+        is_file,
+        name: fname,
+        len,
+        modified,
+        icon,
+    } in entries
+    {
         let size_display = if is_file {
             format!(
                 "<abbr title=\"{} B\">{}</abbr>",
@@ -1042,7 +1065,7 @@ fn directory_listing_rows(
             relpath_escaped,
             escaped_fname,
             if is_file { "file" } else { "dir" },
-            file_icon_suffix(&path, is_file),
+            icon,
             relpath_escaped,
             escaped_fname,
             NoHtmlLiteral(&fname),
@@ -1068,13 +1091,35 @@ mod listing_budget_tests {
     use crate::test_support::{TestDir, config};
 
     #[test]
+    fn listing_rows_use_only_snapshot_data_after_namespace_changes() {
+        let dir = TestDir::new();
+        let path = dir.path().join("file.unknownext");
+        std::fs::write(&path, b"plain").unwrap();
+        let config = config(dir.path(), &[]);
+        let entries = snapshot_listing(
+            &config,
+            crate::util::metadata::directory_entries(dir.path()).unwrap(),
+        );
+        std::fs::remove_file(path).unwrap();
+        let rows =
+            String::from_utf8(directory_listing_rows(&config, entries, "/", false, 4096).unwrap())
+                .unwrap();
+        assert!(rows.contains("file_text_icon"));
+        assert!(rows.contains("file.unknownext"));
+        assert!(rows.contains("5 B"));
+    }
+
+    #[test]
     fn html_rows_stop_at_the_output_budget_without_losing_escaping() {
         let directory = TestDir::new();
         std::fs::write(directory.path().join("a&b.txt"), b"content").unwrap();
         let config = config(directory.path(), &[]);
         let rows = directory_listing_rows(
             &config,
-            crate::util::metadata::directory_entries(directory.path()).unwrap(),
+            snapshot_listing(
+                &config,
+                crate::util::metadata::directory_entries(directory.path()).unwrap(),
+            ),
             "/",
             false,
             4096,
@@ -1084,7 +1129,10 @@ mod listing_budget_tests {
         assert_eq!(
             directory_listing_rows(
                 &config,
-                crate::util::metadata::directory_entries(directory.path()).unwrap(),
+                snapshot_listing(
+                    &config,
+                    crate::util::metadata::directory_entries(directory.path()).unwrap()
+                ),
                 "/",
                 false,
                 rows.len() - 1,

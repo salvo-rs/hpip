@@ -4,11 +4,84 @@ window.addEventListener("DOMContentLoaded", function() {
   const SUPPORTED_TYPES = ["Files", "application/x-moz-file"];
 
   let body = document.getElementsByTagName("body")[0];
-  let file_upload_text = null;
-  let remaining_files = 0;
-  let pending_discovery = 0;
-  let had_error = false;
-  let had_upload = false;
+  const max_active = 4;
+  const file_upload = document.querySelector("input[type=file]");
+  const upload_list = document.createElement("dl");
+  const status = document.createElement("span");
+  const cancel = document.createElement("button");
+  const errors = document.createElement("details");
+  const summary = document.createElement("summary");
+  const clear = document.createElement("button");
+  const messages = document.createElement("pre");
+  let current = null;
+
+  cancel.type = clear.type = "button";
+  cancel.innerText = "Cancel uploads";
+  clear.innerText = "Clear errors";
+  clear.onclick = () => {
+    messages.textContent = "";
+    errors.hidden = true;
+  };
+  cancel.hidden = errors.hidden = true;
+  errors.append(summary, messages, clear);
+  file_upload.parentElement.append(status, cancel, errors, upload_list);
+  cancel.onclick = () => {
+    const batch = current;
+    if(!batch) return;
+    current = null;
+    batch.queue.length = 0;
+    for(const request of batch.active) request.abort();
+    upload_list.replaceChildren();
+    cancel.hidden = true;
+    status.innerText = " Upload cancelled";
+  };
+
+  // Concurrent transfers share a bounded set of live requests and progress rows.
+  // Late directory callbacks from a cancelled batch cannot join its successor.
+  function discover(callback) {
+    if(!current) {
+      current = {active: new Set(), queue: [], next: 0, pending: 0, failed: 0, uploaded: 0};
+      cancel.hidden = false;
+    }
+    const batch = current;
+    ++batch.pending;
+    try {
+      callback(batch);
+    } catch(error) {
+      report_error(batch, "file selection", error);
+    } finally {
+      --batch.pending;
+      pump(batch);
+    }
+  }
+
+  function report_error(batch, name, error) {
+    ++batch.failed;
+    errors.hidden = false;
+    errors.open = true;
+    summary.innerText = batch.failed + " upload error(s) in this batch";
+    // Keep a bounded history, including failures from the preceding batch.
+    messages.textContent = (name + ": " + String(error).slice(0, 512) + "\n" + messages.textContent).slice(0, 8192);
+  }
+
+  function pump(batch) {
+    if(batch !== current) return;
+    while(batch.active.size < max_active && batch.next < batch.queue.length) {
+      const {path, file} = batch.queue[batch.next];
+      batch.queue[batch.next++] = null;
+      start_upload(batch, path, file);
+    }
+    if(batch.next === batch.queue.length) batch.next = batch.queue.length = 0;
+    const remaining = batch.active.size + batch.queue.length - batch.next;
+    status.innerText = remaining ? " " + remaining + " remaining " : "";
+    if(!remaining && !batch.pending) {
+      current = null;
+      cancel.hidden = true;
+      if(batch.uploaded && !batch.failed)
+        window.location.reload();
+    }
+  }
+
   let url = document.location.pathname;
   if(!url.endsWith("/"))
     url += "/";
@@ -37,62 +110,40 @@ window.addEventListener("DOMContentLoaded", function() {
   });
 
   function process_transfer(transfer) {
-    ++pending_discovery;
-    try {
+    discover(batch => {
       const items = Array.from(transfer.items || []).filter(item => item.kind === "file");
       if(items.length) {
         for(const item of items) {
           try {
             const entry = item.webkitGetAsEntry ? item.webkitGetAsEntry() : null;
-            if(entry)
-              recurse_upload(entry, url);
-            else {
-              const file = item.getAsFile ? item.getAsFile() : null;
-              if(!file)
-                throw new Error("No file available from the transfer item");
-              upload_file(url + encodeURIComponent(file.name), file);
+            if(entry) {
+              recurse_upload(batch, entry);
+            } else {
+              const file = item.getAsFile && item.getAsFile();
+              if(!file) throw new Error("No file available from the transfer item");
+              batch.queue.push({path: url + encodeURIComponent(file.name), file});
             }
           } catch(error) {
-            discovery_error("a dropped file", error);
+            report_error(batch, "a dropped file", error);
           }
         }
       } else {
-        for(const file of Array.from(transfer.files || []))
-          upload_file(url + encodeURIComponent(file.name), file);
+        enqueue_files(batch, transfer.files || []);
       }
-    } finally {
-      --pending_discovery;
-      maybe_reload();
-    }
+    });
   }
 
-  function maybe_reload() {
-    if(had_upload && !had_error && !remaining_files && !pending_discovery)
-      window.location.reload();
+  function enqueue_files(batch, files) {
+    for(const file of files)
+      batch.queue.push({path: url + encodeURIComponent(file.name), file});
   }
-
-  function discovery_error(name, error) {
-    had_error = true;
-    let line = document.createElement("dd");
-    line.innerText = "Unable to read " + name + ": " + (error.message || error);
-    upload_list.appendChild(line);
-  }
-
-  let file_upload = document.querySelector("input[type=file]");
-  let upload_list = document.createElement("dl");
-  file_upload.parentElement.appendChild(upload_list);
 
   file_upload.addEventListener("change", function() {
-    for(let i = file_upload.files.length - 1; i >= 0; --i) {
-      let file = file_upload.files[i];
-      upload_file(url + encodeURIComponent(file.name), file);
-    }
+    discover(batch => enqueue_files(batch, file_upload.files));
+    file_upload.value = "";
   });
 
-  function upload_file(req_url, file) {
-    ++remaining_files;
-    had_upload = true;
-
+  function start_upload(batch, req_url, file) {
     let filename_line = document.createElement("dt");
     filename_line.innerText = file.name;
     upload_list.appendChild(filename_line)
@@ -122,25 +173,21 @@ window.addEventListener("DOMContentLoaded", function() {
     progress_line.appendChild(progress_time);
     upload_list.appendChild(progress_line)
 
-    if(!file_upload_text) {
-      file_upload_text = document.createTextNode(1);
-      file_upload.parentNode.insertBefore(file_upload_text, file_upload.nextSibling); // insertafter
-    } else
-      file_upload_text.data = remaining_files;
-
-    let request = new XMLHttpRequest();
-    request.addEventListener("loadend", function(e) {
-      --remaining_files;
-      if(request.status >= 200 && request.status < 300) {
-        filename_line.remove();
-        progress_line.remove();
-      } else {
-        had_error = true;
-        progress_line.innerText = request.response;
-        file_upload.disabled = true;
-      }
-      file_upload_text.data = remaining_files;
-      maybe_reload();
+    const request = new XMLHttpRequest();
+    batch.active.add(request);
+    function complete(error) {
+      if(!batch.active.delete(request) || batch !== current) return;
+      filename_line.remove();
+      progress_line.remove();
+      if(error)
+        report_error(batch, file.name, error);
+      else
+        ++batch.uploaded;
+      queueMicrotask(() => pump(batch));
+    }
+    request.addEventListener("loadend", () => {
+      const ok = request.status >= 200 && request.status < 300;
+      complete(ok ? null : request.response || "Upload failed (HTTP " + request.status + ")");
     });
 
     let start = 0;
@@ -167,54 +214,59 @@ window.addEventListener("DOMContentLoaded", function() {
     };
     request.upload.addEventListener("progress", prog);
 
-    request.open("PUT", req_url);
-    if(file.lastModified)
-      request.setRequestHeader("X-Last-Modified", file.lastModified);
-    request.send(file);
+    try {
+      request.open("PUT", req_url);
+      if(file.lastModified)
+        request.setRequestHeader("X-Last-Modified", file.lastModified);
+      request.send(file);
+    } catch(error) {
+      complete(error);
+    }
   }
 
-  function recurse_upload(entry, base_url) {
-    ++pending_discovery;
+  function recurse_upload(batch, entry) {
+    if(batch !== current) return;
+    ++batch.pending;
     let settled = false;
     function finish(error) {
-      if(settled)
-        return;
+      if(settled || batch !== current) return;
       settled = true;
-      if(error)
-        discovery_error(entry ? entry.fullPath : "entry", error);
-      --pending_discovery;
-      maybe_reload();
+      if(error) report_error(batch, entry.fullPath, error);
+      --batch.pending;
+      pump(batch);
     }
     try {
-      if(!entry)
-        throw new Error("No filesystem entry available");
       if(entry.isFile) {
         function ready(file) {
-          upload_file(base_url + entry.fullPath.split("/").filter(function(seg) { return seg; }).map(encodeURIComponent).join("/"), file);
-          finish();
+          if(settled || batch !== current) return;
+          try {
+            const path = url + entry.fullPath.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+            batch.queue.push({path, file});
+            finish();
+          } catch(error) {
+            finish(error);
+          }
         }
         if(entry.file)
           entry.file(ready, finish);
         else
           Promise.resolve(entry.getFile()).then(ready, finish);
-      } else
-        all_in_reader(entry.createReader(), function(child) {
-          recurse_upload(child, base_url);
-        }, finish);
-    } catch(error) {
-      finish(error);
-    }
-  }
-
-  function all_in_reader(reader, f, finish) {
-    try {
-      reader.readEntries(function(entries) {
-        entries.forEach(f);
-        if(entries.length)
-          all_in_reader(reader, f, finish);
-        else
-          finish();
-      }, finish);
+      } else {
+        const reader = entry.createReader();
+        function read() {
+          try {
+            reader.readEntries(entries => {
+              if(settled || batch !== current) return;
+              for(const child of entries) recurse_upload(batch, child);
+              if(entries.length) read();
+              else finish();
+            }, finish);
+          } catch(error) {
+            finish(error);
+          }
+        }
+        read();
+      }
     } catch(error) {
       finish(error);
     }
