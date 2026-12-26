@@ -26,8 +26,8 @@ pub struct FilesetData {
     pub files: Vec<RawFileData>,
 }
 
-fn get_raw_fs_metadata(path: &std::path::Path) -> RawFileData {
-    let mime_type = guess_mime_type(path, &std::collections::BTreeMap::new());
+fn get_raw_fs_metadata(path: &Path, config: &AppConfig) -> RawFileData {
+    let mime_type = guess_mime_type(path, &config.mime_type_overrides);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -154,7 +154,7 @@ fn raw_fs_file(config: &AppConfig, req_p: &Path, remote: &str) -> FilesetData {
         writes_supported: config.writes_temp_dir.is_some(),
         is_root: false,
         is_file: true,
-        files: vec![get_raw_fs_metadata(req_p)],
+        files: vec![get_raw_fs_metadata(req_p, config)],
     }
 }
 
@@ -202,7 +202,7 @@ fn raw_fs_dir(
                 .map(|ft| is_actually_file(&ft, &path))
                 .unwrap_or(false);
             if is_file {
-                get_raw_fs_metadata(&path)
+                get_raw_fs_metadata(&path, config)
             } else {
                 RawFileData {
                     mime_type: "text/directory".to_string(),
@@ -293,6 +293,42 @@ mod snapshot_tests {
         handle_rfsapi_inner(&mut request, &mut response, &config).await;
         assert_eq!(response.status_code, Some(StatusCode::UNAUTHORIZED));
         assert!(!response.take_string().await.unwrap().contains("member.txt"));
+    }
+
+    #[tokio::test]
+    async fn mime_overrides_are_shared_by_files_and_metadata() {
+        let dir = crate::test_support::TestDir::new();
+        std::fs::write(dir.path().join("file.txt"), "fixture").unwrap();
+        for (flags, expected) in [
+            (vec!["-d"], "text/plain"),
+            (vec!["-d", "-m", "txt:text/markdown"], "text/markdown"),
+        ] {
+            let service = Service::new(crate::build_router(crate::test_support::config(
+                dir.path(),
+                &flags,
+            )));
+            let file = "http://localhost/file.txt";
+            for req in [TestClient::get(file), TestClient::head(file)] {
+                let response = req.send(&service).await;
+                assert_eq!(response.headers()["content-type"], expected);
+            }
+            for url in [file, "http://localhost/"] {
+                let mut json = TestClient::get(url)
+                    .add_header("Accept", "application/json", true)
+                    .send(&service)
+                    .await;
+                let value: serde_json::Value =
+                    serde_json::from_str(&json.take_string().await.unwrap()).unwrap();
+                assert_eq!(value["files"][0]["mime_type"], expected);
+            }
+            let mut xml =
+                RequestBuilder::new(file, salvo::http::Method::from_bytes(b"PROPFIND").unwrap())
+                    .add_header("Depth", "0", true)
+                    .send(&service)
+                    .await;
+            assert_eq!(xml.status_code, Some(StatusCode::MULTI_STATUS));
+            assert!(xml.take_string().await.unwrap().contains(expected));
+        }
     }
 
     #[tokio::test]

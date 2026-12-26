@@ -10,7 +10,7 @@ use crate::util::{INDEX_EXTENSIONS, guess_mime_type, is_symlink};
 pub(super) enum Representation {
     File,
     Json,
-    Archive(ArchiveType),
+    Archive(ArchiveType, &'static str),
     NotAcceptable,
 }
 
@@ -71,6 +71,30 @@ fn preferences(req: &Request) -> Vec<Preference> {
         .collect()
 }
 
+fn match_specificity(range: &mime::Mime, offered: &mime::Mime) -> Option<usize> {
+    if !range
+        .params()
+        .all(|(name, value)| offered.get_param(name) == Some(value))
+    {
+        return None;
+    }
+    if range.essence_str() == "*/*" {
+        Some(0)
+    } else if range.type_() == offered.type_()
+        && range.subtype() == mime::STAR
+        && range.suffix().is_none()
+    {
+        Some(1)
+    } else if range
+        .essence_str()
+        .eq_ignore_ascii_case(offered.essence_str())
+    {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 // The most specific matching media range controls an offered representation's qvalue.
 // In particular, an explicit q=0 must beat an otherwise acceptable wildcard.
 fn score(preferences: &[Preference], offered: &mime::Mime) -> Option<(u16, usize, usize)> {
@@ -78,23 +102,7 @@ fn score(preferences: &[Preference], offered: &mime::Mime) -> Option<(u16, usize
         .iter()
         .filter_map(|preference| {
             let range = &preference.media;
-            let specificity = if range.type_() == mime::STAR {
-                0
-            } else if range.type_() != offered.type_() {
-                return None;
-            } else if range.subtype() == mime::STAR {
-                1
-            } else if range.subtype() == offered.subtype() {
-                2
-            } else {
-                return None;
-            };
-            if !range
-                .params()
-                .all(|(name, value)| offered.get_param(name) == Some(value))
-            {
-                return None;
-            }
+            let specificity = match_specificity(range, offered)?;
             let specificity = specificity * 100 + range.params().count();
             Some((
                 specificity,
@@ -154,7 +162,11 @@ pub(super) fn select(req: &Request, config: &AppConfig, path: &Path) -> Represen
             (ArchiveType::Zip, "application/zip"),
             (ArchiveType::Zip, "application/x-zip-compressed"),
         ] {
-            candidates.push((Representation::Archive(kind), media.parse().unwrap(), true));
+            candidates.push((
+                Representation::Archive(kind, media),
+                media.parse().unwrap(),
+                true,
+            ));
         }
     }
     let mut selected = Representation::NotAcceptable;
@@ -164,7 +176,7 @@ pub(super) fn select(req: &Request, config: &AppConfig, path: &Path) -> Represen
         if explicit
             && !preferences
                 .iter()
-                .any(|p| p.media.type_() == media.type_() && p.media.subtype() == media.subtype())
+                .any(|p| match_specificity(&p.media, &media) == Some(2))
         {
             continue;
         }
@@ -262,6 +274,114 @@ mod tests {
                 assert_eq!(response.status_code, Some(StatusCode::OK), "{accept}");
                 assert_eq!(response.headers()["content-type"], expected, "{accept}");
                 response.take_bytes(None).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn suffixes_and_exclusions_apply_to_explicit_and_normal_candidates() {
+        let dir = crate::test_support::TestDir::new();
+        std::fs::write(dir.path().join("file.txt"), "fixture").unwrap();
+        std::fs::write(dir.path().join("demo.svg"), "<svg/>").unwrap();
+        let service = Service::new(crate::build_router(crate::test_support::config(
+            dir.path(),
+            &["-A"],
+        )));
+        for (path, accept, expected) in [
+            ("demo.svg", "image/svg+test", None),
+            ("demo.svg", "image/svg", None),
+            (
+                "demo.svg",
+                "image/svg+xml, image/svg;q=0",
+                Some("image/svg+xml"),
+            ),
+            (
+                "demo.svg",
+                "image/svg+test;q=0, image/*",
+                Some("image/svg+xml"),
+            ),
+            (
+                "file.txt",
+                "application/json+test, application/json;q=0",
+                None,
+            ),
+            (
+                "file.txt",
+                "application/json;q=0, application/json+test",
+                None,
+            ),
+            ("file.txt", "application/json+test, application/*", None),
+            ("file.txt", "application/json;q=0", None),
+            ("file.txt", "application/problem+json", None),
+            ("", "application/tar;q=0, application/x-tar;q=0", None),
+            (
+                "",
+                "application/zip;q=0, application/x-zip-compressed;q=0",
+                None,
+            ),
+        ] {
+            let url = format!("http://localhost/{path}");
+            for req in [TestClient::get(&url), TestClient::head(&url)] {
+                let response = req.add_header("Accept", accept, true).send(&service).await;
+                if let Some(media) = expected {
+                    assert_eq!(response.status_code, Some(StatusCode::OK), "{accept}");
+                    assert_eq!(response.headers()["content-type"], media, "{accept}");
+                } else {
+                    assert_eq!(
+                        response.status_code,
+                        Some(StatusCode::NOT_ACCEPTABLE),
+                        "{accept}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_headers_keep_the_selected_alias_for_get_and_head() {
+        let dir = crate::test_support::TestDir::new();
+        std::fs::write(dir.path().join("file.txt"), "fixture").unwrap();
+        let service = Service::new(crate::build_router(crate::test_support::config(
+            dir.path(),
+            &["-A"],
+        )));
+        for (media, excluded, zip) in [
+            ("application/tar", "application/x-tar", false),
+            ("application/x-tar", "application/tar", false),
+            ("application/zip", "application/x-zip-compressed", true),
+            ("application/x-zip-compressed", "application/zip", true),
+        ] {
+            for accept in [media.to_owned(), format!("{media}, {excluded};q=0")] {
+                let mut head = TestClient::head("http://localhost/")
+                    .add_header("Accept", accept.clone(), true)
+                    .send(&service)
+                    .await;
+                assert_eq!(head.status_code, Some(StatusCode::OK));
+                assert_eq!(head.headers()["content-type"], media);
+                assert!(head.take_bytes(None).await.unwrap().is_empty());
+                let mut get = TestClient::get("http://localhost/")
+                    .add_header("Accept", accept, true)
+                    .send(&service)
+                    .await;
+                assert_eq!(get.headers()["content-type"], media);
+                let bytes = get.take_bytes(None).await.unwrap();
+                if zip {
+                    let archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+                    assert!(
+                        archive
+                            .file_names()
+                            .any(|name| name.unwrap().ends_with("file.txt"))
+                    );
+                } else {
+                    let mut archive = tar::Archive::new(bytes.as_ref());
+                    assert!(
+                        archive.entries().unwrap().any(|e| e
+                            .unwrap()
+                            .path()
+                            .unwrap()
+                            .ends_with("file.txt"))
+                    );
+                }
             }
         }
     }
