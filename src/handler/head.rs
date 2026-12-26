@@ -247,11 +247,7 @@ fn select_head_snapshot(
                 return Err(Box::new(res));
             }
             if !req.uri().path().ends_with('/') {
-                res.status_code(StatusCode::SEE_OTHER);
-                res.headers_mut().insert(
-                    "location",
-                    format!("{}/", req.uri().path()).parse().unwrap(),
-                );
+                super::get::redirect_index(req, &mut res);
                 return Err(Box::new(res));
             }
             path = index;
@@ -331,6 +327,84 @@ mod tests {
                 assert!(!head.headers().contains_key("content-length"));
                 assert!(head.take_bytes(None).await.unwrap().is_empty());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn index_redirect_preserves_raw_path_and_query_for_get_and_head() {
+        let dir = crate::test_support::TestDir::new();
+        std::fs::create_dir(dir.path().join("my folder")).unwrap();
+        std::fs::write(dir.path().join("my folder/index.html"), "fixture").unwrap();
+        let service = Service::new(crate::build_router(crate::test_support::config(
+            dir.path(),
+            &[],
+        )));
+        for query in [
+            "",
+            "?",
+            "?lang=zh",
+            "?tag=x&tag=y&empty=&flag",
+            "?path=%2Fdir%3Fa%3D1%26b%3D2+text&slash=/",
+        ] {
+            let url = format!("http://localhost/my%20folder{query}");
+            for req in [TestClient::get(&url), TestClient::head(&url)] {
+                let mut response = req.send(&service).await;
+                assert_eq!(response.status_code, Some(StatusCode::SEE_OTHER));
+                assert_eq!(
+                    response.headers()["location"],
+                    format!("/my%20folder/{query}")
+                );
+                assert!(response.take_bytes(None).await.unwrap().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_encode_disables_file_and_zip_compression_but_keeps_listing_negotiation() {
+        let dir = crate::test_support::TestDir::new();
+        std::fs::write(
+            dir.path().join("file.txt"),
+            "compressible fixture\n".repeat(2000),
+        )
+        .unwrap();
+        for (flags, method) in [
+            (vec!["-A"], zip::CompressionMethod::Deflated),
+            (vec!["-A", "--no-encode"], zip::CompressionMethod::Stored),
+        ] {
+            let service = Service::new(crate::build_router(crate::test_support::config(
+                dir.path(),
+                &flags,
+            )));
+            let root = "http://localhost/";
+            for req in [TestClient::get(root), TestClient::head(root)] {
+                let response = req
+                    .add_header("Accept-Encoding", "gzip,identity;q=0", true)
+                    .send(&service)
+                    .await;
+                assert_eq!(response.status_code, Some(StatusCode::OK));
+                assert_eq!(response.headers()["content-encoding"], "gzip");
+            }
+            if method == zip::CompressionMethod::Stored {
+                for req in [
+                    TestClient::get("http://localhost/file.txt"),
+                    TestClient::head("http://localhost/file.txt"),
+                ] {
+                    let response = req
+                        .add_header("Accept-Encoding", "gzip", true)
+                        .send(&service)
+                        .await;
+                    assert_eq!(response.status_code, Some(StatusCode::OK));
+                    assert!(!response.headers().contains_key("content-encoding"));
+                }
+            }
+            let mut response = TestClient::get(root)
+                .add_header("Accept", "application/zip", true)
+                .send(&service)
+                .await;
+            assert_eq!(response.status_code, Some(StatusCode::OK));
+            let bytes = response.take_bytes(None).await.unwrap();
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            assert_eq!(archive.by_name("file.txt").unwrap().compression(), method);
         }
     }
 

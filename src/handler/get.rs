@@ -148,9 +148,7 @@ fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapsho
             return GetSnapshot::Response(response);
         }
         if !url.ends_with('/') {
-            res.status_code(StatusCode::SEE_OTHER);
-            res.headers_mut()
-                .insert("location", format!("{url}/").parse().unwrap());
+            redirect_index(req, &mut res);
             return GetSnapshot::Response(res);
         }
         path = index;
@@ -171,6 +169,19 @@ fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapsho
             GetSnapshot::Response(res)
         }
     }
+}
+
+/// Append a slash to the path without decoding or reserializing the query.
+pub(super) fn redirect_index(req: &Request, res: &mut Response) {
+    let uri = req.uri();
+    let mut location = format!("{}/", uri.path());
+    if let Some(query) = uri.query() {
+        location.push('?');
+        location.push_str(query);
+    }
+    res.status_code(StatusCode::SEE_OTHER);
+    res.headers_mut()
+        .insert("location", location.parse().unwrap());
 }
 
 /// GET and HEAD select the same authorized default-index candidate.

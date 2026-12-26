@@ -80,7 +80,7 @@ hpip -A /path/to/files
 | `-l, --no-listings` | Disable directory listings |
 | `-i, --no-indices` | Don't auto-serve index files |
 | `-x, --strip-extensions` | Strip index extensions from URLs |
-| `-e, --no-encode` | Disable on-the-fly compression |
+| `-e, --no-encode` | Disable compression for files served from disk and ZIP entries. Generated directory listings still negotiate compression. |
 
 ### Write Access
 
@@ -148,6 +148,12 @@ downloads also reject unsupported special file types.
 | `--encoded-filesystem <SIZE>` | Max disk cache for compressed files (e.g. `100M`, `1G`) |
 | `--encoded-generated <SIZE>` | Max memory cache for compressed responses |
 | `--encoded-prune <TIME>` | Prune cached files older than TIME (e.g. `1h`, `1d`) |
+
+With `--no-encode`, regular files and directory index files are served without
+HTTP content coding. A request for such a file that excludes `identity` receives
+`406 Not Acceptable`. ZIP archives store file contents without deflating them.
+Generated directory listings still honor `Accept-Encoding` for GET and HEAD.
+The `--encoded-generated` option limits the cache for generated responses.
 
 Cache admission enforces aggregate limits even when no expiry interval is set.
 Defaults are 256 MiB on disk and 16 MiB for generated responses, with a separate
