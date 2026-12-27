@@ -7,6 +7,11 @@ use percent_encoding;
 
 use super::MAX_SYMLINKS;
 
+/// Keep walkdir 2's limit on open descriptors per traversal.
+pub(crate) fn walk_dir(root: &Path) -> walkdir::WalkDir {
+    walkdir::WalkDir::new(root).max_open(10)
+}
+
 /// Percent-decode a string. Returns None if the result is not valid UTF-8.
 pub fn percent_decode(s: &str) -> Option<Cow<'_, str>> {
     percent_encoding::percent_decode(s.as_bytes())

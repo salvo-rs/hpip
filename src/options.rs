@@ -86,7 +86,8 @@ struct Cli {
     #[arg(short = 'i', long = "no-indices")]
     no_indices: bool,
 
-    /// Disable compression for files and ZIP entries. Generated directory listings still negotiate compression.
+    /// Disable compression for files and ZIP entries. Generated directory listings still negotiate
+    /// compression.
     #[arg(short = 'e', long = "no-encode")]
     no_encode: bool,
 

@@ -8,7 +8,7 @@ use salvo::prelude::*;
 
 use crate::config::{AppConfig, log_msg};
 use crate::util::USER_AGENT;
-use crate::util::path::decoded_url_path;
+use crate::util::path::{decoded_url_path, walk_dir};
 
 /// Check authentication. Returns Some(Response) if auth fails, None if auth passes.
 /// Takes config directly to avoid borrow conflicts with depot.
@@ -103,7 +103,7 @@ pub fn check_tree_auth(req: &Request, config: &AppConfig, url_path: &str) -> Opt
     }
     // Inspect real members as well, including directory aliases that point to
     // protected resources outside the requested logical subtree.
-    for (count, entry) in walkdir::WalkDir::new(&root)
+    for (count, entry) in walk_dir(&root)
         .follow_links(config.follow_symlinks)
         .max_depth(256)
         .into_iter()
