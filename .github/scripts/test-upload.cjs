@@ -6,7 +6,8 @@ const vm = require('node:vm');
 
 function uploader() {
   class Element {
-    constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.listeners = {}; }
+    constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.listeners = {}; this.textContent = ''; }
+    append(...children) { for (const child of children) this.appendChild(child); }
     appendChild(child) { child.parentNode = this; child.parentElement = this; this.children.push(child); return child; }
     insertBefore(child) { return this.appendChild(child); }
     addEventListener(name, callback) { this.listeners[name] = callback; }
@@ -34,10 +35,18 @@ function uploader() {
     createElement(tag) { return new Element(tag); },
     createTextNode(data) { return { data }; },
   };
-  const context = vm.createContext({ document, window: { location, addEventListener(name, callback) { if (name === 'DOMContentLoaded') ready = callback; } }, XMLHttpRequest: Request });
+  const context = vm.createContext({ document, window: { location, addEventListener(name, callback) { if (name === 'DOMContentLoaded') ready = callback; } }, XMLHttpRequest: Request, queueMicrotask });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../../assets/upload.js'), 'utf8'), context);
   ready();
-  return { body, input, requests, reloads: () => reloads, complete(request, status = 201) { Object.assign(request, { status, response: status === 201 ? '' : 'failed' }); request.listeners.loadend({}); } };
+  return {
+    body, input, requests, reloads: () => reloads,
+    async complete(request, status = 201) {
+      Object.assign(request, { status, response: status === 201 ? '' : 'failed' });
+      request.listeners.loadend({});
+      // Let the uploader process its queued completion before checking for reloads.
+      await Promise.resolve();
+    },
+  };
 }
 
 test('upload progress uses its supplied event without a legacy global event', () => {
@@ -53,7 +62,7 @@ test('upload progress uses its supplied event without a legacy global event', ()
   assert.equal(progress.max, 1024);
 });
 
-test('folder upload waits for delayed file discovery and every reader batch', () => {
+test('folder upload waits for delayed file discovery and every reader batch', async () => {
   const page = uploader();
   const reads = [];
   const files = [];
@@ -62,11 +71,11 @@ test('folder upload waits for delayed file discovery and every reader batch', ()
   reads.shift().ok(['one.txt', 'two.txt'].map(name => ({ isFile: true, fullPath: '/folder/' + name, file(ok, fail) { files.push({ name, ok, fail }); } })));
   const first = files.shift();
   first.ok({ name: first.name });
-  page.complete(page.requests[0]);
+  await page.complete(page.requests[0]);
   assert.equal(page.reloads(), 0, 'a first completed file must not cancel undiscovered files');
   const second = files.shift();
   second.ok({ name: second.name });
-  page.complete(page.requests[1]);
+  await page.complete(page.requests[1]);
   assert.equal(page.reloads(), 0, 'the reader has not signaled its final batch');
   reads.shift().ok([]);
   assert.equal(page.reloads(), 1);
@@ -81,11 +90,13 @@ test('folder discovery failure remains visible instead of reporting upload compl
   assert.equal(typeof fail, 'function');
   fail(new Error('permission denied'));
   assert.equal(page.reloads(), 0);
-  const list = page.body.children.find(child => child.tagName === 'DL');
-  assert.match(list.children.at(-1).innerText, /folder.*permission denied/);
+  const errors = page.body.children.find(child => child.tagName === 'DETAILS');
+  assert.equal(errors.hidden, false);
+  assert.equal(errors.open, true);
+  assert.match(errors.children.find(child => child.tagName === 'PRE').textContent, /folder.*permission denied/);
 });
 
-test('mixed transfer items select actual file entries rather than parallel indexes', () => {
+test('mixed transfer items select actual file entries rather than parallel indexes', async () => {
   const page = uploader();
   const file = { name: 'image#one.png' };
   const transfer = {
@@ -99,16 +110,16 @@ test('mixed transfer items select actual file entries rather than parallel index
   assert.equal(page.requests.length, 1);
   assert.equal(page.requests[0].file, file);
   assert.equal(page.requests[0].url, '/base/image%23one.png');
-  page.complete(page.requests[0]);
+  await page.complete(page.requests[0]);
   assert.equal(page.reloads(), 1);
 });
 
-test('clipboard-style file lists without entry APIs still upload every file', () => {
+test('clipboard-style file lists without entry APIs still upload every file', async () => {
   const page = uploader();
   const files = [{ name: 'one.txt' }, { name: 'two.txt' }];
   assert.doesNotThrow(() => page.body.listeners.paste({ target: page.body, preventDefault() {}, clipboardData: { files } }));
   assert.equal(page.requests.length, 2);
   for(const request of page.requests)
-    page.complete(request);
+    await page.complete(request);
   assert.equal(page.reloads(), 1);
 });
