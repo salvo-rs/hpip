@@ -8,7 +8,8 @@ use crate::config::AppConfig;
 #[cfg(test)]
 use crate::util::write_conditions::MUTATION_LOCK;
 use crate::util::write_conditions::{
-    MutationGuard, WriteConditions, expand_path_keys, lock_mutation_blocking, mutation_transaction,
+    MutationGuard, WriteConditions, entry_is_case_insensitive, expand_path_keys,
+    lock_mutation_blocking, mutation_transaction, paths_are_case_insensitive,
 };
 use crate::util::*;
 
@@ -130,9 +131,14 @@ fn commit_delete_with_remover(
         std::fs::remove_file(&path)?;
     } else if !segments.is_empty() && !symlink_meta.file_type().is_symlink() {
         let delete_keys = expand_path_keys(&path);
+        let path_case_insensitive =
+            paths_are_case_insensitive(&config.hosted_directory.1, &delete_keys);
         match stage_directory_trash(&config.hosted_directory.1, &path) {
             Ok(trash) => {
-                let in_flight = config.in_flight_deletes.register(delete_keys);
+                let case_insensitive = path_case_insensitive || entry_is_case_insensitive(&trash);
+                let in_flight = config
+                    .in_flight_deletes
+                    .register_with_case(delete_keys, case_insensitive);
                 // The target is already atomically detached under a hidden internal
                 // name; release the namespace lock before unlinking its tree.
                 drop(guard);
@@ -652,5 +658,133 @@ mod commit_tests {
             }
             assert_no_internal_entries(fixture.path());
         }
+    }
+
+    #[tokio::test]
+    async fn case_insensitive_delete_blocks_differently_cased_put_from_clobbering_restoration() {
+        use std::time::Duration;
+
+        use salvo::test::TestClient;
+
+        let fixture = TestDir::new();
+        let tree = fixture.path().join("Tree");
+        std::fs::create_dir_all(tree.join("nested")).unwrap();
+        std::fs::write(tree.join("nested/surviving.txt"), b"surviving").unwrap();
+        let fs_is_case_insensitive = entry_is_case_insensitive(&tree);
+
+        if fs_is_case_insensitive {
+            let cfg = config(fixture.path(), &["-w", "-d"]);
+            let (detached_tx, detached_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+
+            let delete_cfg = cfg.clone();
+            let delete_task = tokio::task::spawn_blocking(move || {
+                let snapshot =
+                    RequestBuilder::new("http://localhost/Tree", salvo::http::Method::DELETE)
+                        .build();
+                let guard = tokio::runtime::Handle::current().block_on(MUTATION_LOCK.lock());
+                commit_delete_with_remover(
+                    &snapshot,
+                    &delete_cfg,
+                    &WriteConditions::default(),
+                    MutationGuard::from_guard(&delete_cfg, guard),
+                    move |_trash| {
+                        detached_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "simulated delete failure",
+                        ))
+                    },
+                )
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), detached_rx)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let service = Arc::new(Service::new(crate::build_router(cfg.clone())));
+            let put_service = service.clone();
+            let put_task = tokio::spawn(async move {
+                TestClient::put("http://localhost/tree/new.txt")
+                    .body("after restore")
+                    .send(&*put_service)
+                    .await
+            });
+
+            // PUT to `/tree/new.txt` must wait while `/Tree` is staged on a
+            // case-insensitive filesystem rather than recreating `/tree`.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(!put_task.is_finished());
+            assert!(!fixture.path().join("tree").exists());
+
+            resume_tx.send(()).unwrap();
+
+            let delete_err = tokio::time::timeout(Duration::from_secs(2), delete_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(delete_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+            let put_res = tokio::time::timeout(Duration::from_secs(2), put_task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(put_res.status_code, Some(StatusCode::CREATED));
+            assert_eq!(
+                std::fs::read(tree.join("nested/surviving.txt")).unwrap(),
+                b"surviving"
+            );
+            assert_eq!(
+                std::fs::read(tree.join("new.txt")).unwrap(),
+                b"after restore"
+            );
+            assert_no_internal_entries(fixture.path());
+        }
+
+        // Also deterministically verify the case-insensitive overlap wait path on
+        // every platform (including case-sensitive Linux filesystems).
+        let sim_fixture = TestDir::new();
+        let sim_cfg = config(sim_fixture.path(), &["-w", "-d"]);
+        let delete_keys = expand_path_keys(&sim_fixture.path().join("Tree"));
+        let in_flight = sim_cfg
+            .in_flight_deletes
+            .register_with_case(delete_keys, true);
+        let sim_service = Arc::new(Service::new(crate::build_router(sim_cfg.clone())));
+        let put_service = sim_service.clone();
+        let put_task = tokio::spawn(async move {
+            TestClient::put("http://localhost/tree/new.txt")
+                .body("waited for case-folded delete")
+                .send(&*put_service)
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!put_task.is_finished());
+        assert!(!sim_fixture.path().join("tree").exists());
+
+        // Sibling `/tree2/ok.txt` must not false-match `/Tree`.
+        let sibling_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            TestClient::put("http://localhost/tree2/ok.txt")
+                .body("disjoint")
+                .send(&*sim_service),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sibling_res.status_code, Some(StatusCode::CREATED));
+
+        drop(in_flight);
+        let put_res = tokio::time::timeout(Duration::from_secs(2), put_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(put_res.status_code, Some(StatusCode::CREATED));
+        assert_eq!(
+            std::fs::read(sim_fixture.path().join("tree/new.txt")).unwrap(),
+            b"waited for case-folded delete"
+        );
     }
 }

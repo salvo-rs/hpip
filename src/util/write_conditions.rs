@@ -41,24 +41,271 @@ fn canonical_ancestor_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn normalize_key_for_platform(path: PathBuf) -> PathBuf {
+fn fold_os_str_case(value: &std::ffi::OsStr) -> std::ffi::OsString {
+    if let Some(text) = value.to_str() {
+        return std::ffi::OsString::from(text.to_lowercase());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = value
+            .as_bytes()
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .collect();
+        std::ffi::OsString::from_vec(bytes)
+    }
     #[cfg(windows)]
     {
-        PathBuf::from(path.to_string_lossy().to_lowercase())
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = value
+            .encode_wide()
+            .map(|unit| {
+                if (u16::from(b'A')..=u16::from(b'Z')).contains(&unit) {
+                    unit + 32
+                } else {
+                    unit
+                }
+            })
+            .collect();
+        std::ffi::OsString::from_wide(&wide)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(unix, windows)))]
     {
-        path
+        std::ffi::OsString::from(value.to_string_lossy().to_lowercase())
     }
 }
 
-pub(crate) fn expand_path_keys(path: &Path) -> Vec<PathBuf> {
-    let mut keys = vec![normalize_key_for_platform(path.to_path_buf())];
-    if let Some(canonical) = canonical_ancestor_path(path) {
-        let canonical = normalize_key_for_platform(canonical);
-        if !keys.contains(&canonical) {
-            keys.push(canonical);
+pub(crate) fn fold_path_case(path: &Path) -> PathBuf {
+    let mut folded = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                folded.push(fold_os_str_case(prefix.as_os_str()));
+            }
+            std::path::Component::RootDir
+            | std::path::Component::CurDir
+            | std::path::Component::ParentDir => {
+                folded.push(component.as_os_str());
+            }
+            std::path::Component::Normal(segment) => {
+                folded.push(fold_os_str_case(segment));
+            }
         }
+    }
+    folded
+}
+
+fn fold_keys(keys: &[PathBuf]) -> Vec<PathBuf> {
+    let mut folded = Vec::with_capacity(keys.len());
+    for key in keys {
+        let candidate = fold_path_case(key);
+        if !folded.contains(&candidate) {
+            folded.push(candidate);
+        }
+    }
+    folded
+}
+
+fn single_char_case_toggle(ch: char) -> char {
+    let mut upper = ch.to_uppercase();
+    if let (Some(u), None) = (upper.next(), upper.next())
+        && u != ch
+    {
+        return u;
+    }
+    let mut lower = ch.to_lowercase();
+    if let (Some(l), None) = (lower.next(), lower.next())
+        && l != ch
+    {
+        return l;
+    }
+    ch
+}
+
+fn alternate_case_name(name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    if let Some(text) = name.to_str() {
+        if text.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+            let toggled: String = text
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_lowercase() {
+                        ch.to_ascii_uppercase()
+                    } else if ch.is_ascii_uppercase() {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+            return Some(std::ffi::OsString::from(toggled));
+        }
+        let toggled: String = text.chars().map(single_char_case_toggle).collect();
+        return (toggled != text).then(|| std::ffi::OsString::from(toggled));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut changed = false;
+        let bytes: Vec<u8> = name
+            .as_bytes()
+            .iter()
+            .map(|&byte| {
+                if byte.is_ascii_lowercase() {
+                    changed = true;
+                    byte.to_ascii_uppercase()
+                } else if byte.is_ascii_uppercase() {
+                    changed = true;
+                    byte.to_ascii_lowercase()
+                } else {
+                    byte
+                }
+            })
+            .collect();
+        changed.then(|| std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let mut changed = false;
+        let wide: Vec<u16> = name
+            .encode_wide()
+            .map(|unit| {
+                if (u16::from(b'a')..=u16::from(b'z')).contains(&unit) {
+                    changed = true;
+                    unit - 32
+                } else if (u16::from(b'A')..=u16::from(b'Z')).contains(&unit) {
+                    changed = true;
+                    unit + 32
+                } else {
+                    unit
+                }
+            })
+            .collect();
+        changed.then(|| std::ffi::OsString::from_wide(&wide))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+fn same_entry_no_follow(existing: &Path, probe: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(probe_meta) = std::fs::symlink_metadata(probe) else {
+            return false;
+        };
+        let Ok(existing_meta) = std::fs::symlink_metadata(existing) else {
+            return false;
+        };
+        existing_meta.dev() == probe_meta.dev() && existing_meta.ino() == probe_meta.ino()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx,
+        };
+
+        let open = |path: &Path| {
+            std::fs::File::options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+        };
+        let Ok(probe_file) = open(probe) else {
+            return false;
+        };
+        let Ok(existing_file) = open(existing) else {
+            return false;
+        };
+        let query_id = |file: &std::fs::File| -> Option<FILE_ID_INFO> {
+            let mut id = FILE_ID_INFO::default();
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle() as _,
+                    FileIdInfo,
+                    (&mut id as *mut FILE_ID_INFO).cast(),
+                    std::mem::size_of::<FILE_ID_INFO>() as u32,
+                )
+            } != 0;
+            (ok && id.FileId.Identifier != [0; 16] && id.FileId.Identifier != [0xff; 16])
+                .then_some(id)
+        };
+        if let (Some(existing_id), Some(probe_id)) =
+            (query_id(&existing_file), query_id(&probe_file))
+        {
+            return existing_id.VolumeSerialNumber == probe_id.VolumeSerialNumber
+                && existing_id.FileId.Identifier == probe_id.FileId.Identifier;
+        }
+        let mut existing_info = BY_HANDLE_FILE_INFORMATION::default();
+        let mut probe_info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe {
+            GetFileInformationByHandle(existing_file.as_raw_handle() as _, &mut existing_info)
+        } != 0
+            && unsafe {
+                GetFileInformationByHandle(probe_file.as_raw_handle() as _, &mut probe_info)
+            } != 0
+        {
+            return existing_info.dwVolumeSerialNumber == probe_info.dwVolumeSerialNumber
+                && existing_info.nFileIndexHigh == probe_info.nFileIndexHigh
+                && existing_info.nFileIndexLow == probe_info.nFileIndexLow;
+        }
+        true
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = existing;
+        std::fs::symlink_metadata(probe).is_ok()
+    }
+}
+
+/// Probe whether `existing_entry`'s parent directory resolves alternate-case
+/// spellings to that same filesystem object.
+pub(crate) fn entry_is_case_insensitive(existing_entry: &Path) -> bool {
+    let Some(parent) = existing_entry.parent() else {
+        return false;
+    };
+    let Some(name) = existing_entry.file_name() else {
+        return false;
+    };
+    let Some(alt_name) = alternate_case_name(name) else {
+        return false;
+    };
+    same_entry_no_follow(existing_entry, &parent.join(alt_name))
+}
+
+/// Check whether any existing component of `keys` below `hosted_root` lives in
+/// a directory that performs case-insensitive lookups.
+pub(crate) fn paths_are_case_insensitive(hosted_root: &Path, keys: &[PathBuf]) -> bool {
+    let stop_roots = expand_path_keys(hosted_root);
+    keys.iter().any(|key| {
+        let mut cursor = key.as_path();
+        while !stop_roots.iter().any(|root| cursor == root) {
+            if entry_is_case_insensitive(cursor) {
+                return true;
+            }
+            let Some(parent) = cursor.parent() else {
+                break;
+            };
+            cursor = parent;
+        }
+        false
+    })
+}
+
+pub(crate) fn expand_path_keys(path: &Path) -> Vec<PathBuf> {
+    let mut keys = vec![path.to_path_buf()];
+    if let Some(canonical) = canonical_ancestor_path(path)
+        && !keys.contains(&canonical)
+    {
+        keys.push(canonical);
     }
     keys
 }
@@ -67,11 +314,52 @@ fn paths_overlap(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 
-fn overlaps_locked(active: &[(u64, Vec<PathBuf>)], keys: &[PathBuf]) -> bool {
-    active.iter().any(|(_, entry_keys)| {
-        entry_keys
+fn key_sets_overlap(left: &[PathBuf], right: &[PathBuf]) -> bool {
+    left.iter().any(|left_key| {
+        right
             .iter()
-            .any(|active_key| keys.iter().any(|key| paths_overlap(active_key, key)))
+            .any(|right_key| paths_overlap(left_key, right_key))
+    })
+}
+
+struct InFlightDeleteEntry {
+    id: u64,
+    exact_keys: Vec<PathBuf>,
+    folded_keys: Vec<PathBuf>,
+    case_insensitive: bool,
+}
+
+struct CandidateKeys {
+    exact: Vec<PathBuf>,
+    folded: Vec<PathBuf>,
+}
+
+impl CandidateKeys {
+    fn from_path(path: &Path) -> Self {
+        Self::from_exact(expand_path_keys(path))
+    }
+
+    fn from_paths(paths: &[&Path]) -> Self {
+        let exact = paths
+            .iter()
+            .flat_map(|path| expand_path_keys(path))
+            .collect();
+        Self::from_exact(exact)
+    }
+
+    fn from_exact(exact: Vec<PathBuf>) -> Self {
+        let folded = fold_keys(&exact);
+        Self { exact, folded }
+    }
+}
+
+fn overlaps_locked(active: &[InFlightDeleteEntry], candidates: &CandidateKeys) -> bool {
+    active.iter().any(|entry| {
+        if entry.case_insensitive {
+            key_sets_overlap(&entry.folded_keys, &candidates.folded)
+        } else {
+            key_sets_overlap(&entry.exact_keys, &candidates.exact)
+        }
     })
 }
 
@@ -80,7 +368,7 @@ fn overlaps_locked(active: &[(u64, Vec<PathBuf>)], keys: &[PathBuf]) -> bool {
 /// deletion restores the directory at its original path.
 #[derive(Default)]
 pub(crate) struct InFlightDeletes {
-    active: std::sync::Mutex<Vec<(u64, Vec<PathBuf>)>>,
+    active: std::sync::Mutex<Vec<InFlightDeleteEntry>>,
     next_id: AtomicU64,
     cvar: std::sync::Condvar,
     notify: tokio::sync::Notify,
@@ -91,18 +379,32 @@ impl InFlightDeletes {
         if self.active.lock().unwrap().is_empty() {
             return false;
         }
-        let keys = expand_path_keys(path);
-        self.overlaps_keys(&keys)
+        let candidates = CandidateKeys::from_path(path);
+        self.overlaps_candidates(&candidates)
     }
 
-    pub(crate) fn overlaps_keys(&self, keys: &[PathBuf]) -> bool {
+    fn overlaps_candidates(&self, candidates: &CandidateKeys) -> bool {
         let active = self.active.lock().unwrap();
-        !active.is_empty() && overlaps_locked(&active, keys)
+        !active.is_empty() && overlaps_locked(&active, candidates)
     }
 
-    pub(crate) fn register(&self, keys: Vec<PathBuf>) -> InFlightDeleteGuard<'_> {
+    pub(crate) fn register_with_case(
+        &self,
+        keys: Vec<PathBuf>,
+        case_insensitive: bool,
+    ) -> InFlightDeleteGuard<'_> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.active.lock().unwrap().push((id, keys));
+        let folded_keys = if case_insensitive {
+            fold_keys(&keys)
+        } else {
+            Vec::new()
+        };
+        self.active.lock().unwrap().push(InFlightDeleteEntry {
+            id,
+            exact_keys: keys,
+            folded_keys,
+            case_insensitive,
+        });
         InFlightDeleteGuard { tracker: self, id }
     }
 
@@ -121,7 +423,7 @@ impl Drop for InFlightDeleteGuard<'_> {
     fn drop(&mut self) {
         {
             let mut active = self.tracker.active.lock().unwrap();
-            active.retain(|(id, _)| *id != self.id);
+            active.retain(|entry| entry.id != self.id);
         }
         self.tracker.cvar.notify_all();
         self.tracker.notify.notify_waiters();
@@ -179,11 +481,12 @@ impl<'a> MutationGuard<'a> {
         {
             return Ok(false);
         }
-        let candidate_keys: Vec<PathBuf> = paths
-            .iter()
-            .flat_map(|path| expand_path_keys(path))
-            .collect();
-        if !self.config.in_flight_deletes.overlaps_keys(&candidate_keys) {
+        let candidates = CandidateKeys::from_paths(paths);
+        if !self
+            .config
+            .in_flight_deletes
+            .overlaps_candidates(&candidates)
+        {
             return Ok(false);
         }
         match tokio::runtime::Handle::try_current() {
@@ -194,7 +497,7 @@ impl<'a> MutationGuard<'a> {
                 // Register before rechecking under the mutex so completion
                 // between check and wait cannot miss this waiter.
                 notified.as_mut().enable();
-                if !config.in_flight_deletes.overlaps_keys(&candidate_keys) {
+                if !config.in_flight_deletes.overlaps_candidates(&candidates) {
                     return Ok(false);
                 }
                 drop(self.guard.take());
@@ -234,11 +537,11 @@ impl<'a> MutationGuard<'a> {
             }
             Err(_) => {
                 let mut active = self.config.in_flight_deletes.active.lock().unwrap();
-                if !overlaps_locked(&active, &candidate_keys) {
+                if !overlaps_locked(&active, &candidates) {
                     return Ok(false);
                 }
                 drop(self.guard.take());
-                while overlaps_locked(&active, &candidate_keys) {
+                while overlaps_locked(&active, &candidates) {
                     if self.config.is_shutting_down() {
                         return Err(MutationAborted);
                     }
@@ -339,6 +642,72 @@ mod mutation_grant_tests {
                     .is_none()
             );
             assert!(LOCK.try_lock().is_ok());
+        }
+    }
+
+    #[test]
+    fn in_flight_deletes_respect_registered_case_semantics_and_component_boundaries() {
+        let fixture = TestDir::new();
+        let root = fixture.path();
+        let tracker = InFlightDeletes::default();
+
+        {
+            let _guard = tracker.register_with_case(expand_path_keys(&root.join("Tree")), true);
+            assert!(tracker.overlaps_path(&root.join("Tree")));
+            assert!(tracker.overlaps_path(&root.join("tree")));
+            assert!(tracker.overlaps_path(&root.join("tree/new.txt")));
+            assert!(tracker.overlaps_path(&root.join("TREE/sub/a")));
+            assert!(tracker.overlaps_path(root));
+            assert!(!tracker.overlaps_path(&root.join("tree2")));
+            assert!(!tracker.overlaps_path(&root.join("tree2/new.txt")));
+            assert!(!tracker.overlaps_path(&root.join("other")));
+        }
+        assert!(!tracker.overlaps_path(&root.join("tree")));
+
+        {
+            let _guard = tracker.register_with_case(expand_path_keys(&root.join("Ümlaut")), true);
+            assert!(tracker.overlaps_path(&root.join("ümlaut/new.txt")));
+            assert!(!tracker.overlaps_path(&root.join("ümlaut2/new.txt")));
+        }
+
+        {
+            let _guard = tracker.register_with_case(expand_path_keys(&root.join("Tree")), false);
+            assert!(tracker.overlaps_path(&root.join("Tree")));
+            assert!(tracker.overlaps_path(&root.join("Tree/new.txt")));
+            assert!(tracker.overlaps_path(root));
+            assert!(!tracker.overlaps_path(&root.join("tree")));
+            assert!(!tracker.overlaps_path(&root.join("tree/new.txt")));
+            assert!(!tracker.overlaps_path(&root.join("TREE/sub/a")));
+            assert!(!tracker.overlaps_path(&root.join("Tree2")));
+        }
+    }
+
+    #[test]
+    fn filesystem_case_probe_handles_uppercase_digits_and_distinct_siblings() {
+        let fixture = TestDir::new();
+        let upper = fixture.path().join("UPPER_DIR");
+        let digits = fixture.path().join("12345");
+        let trash = fixture.path().join(".hpip-internal-delete-42-0");
+        std::fs::create_dir(&upper).unwrap();
+        std::fs::create_dir(&digits).unwrap();
+        std::fs::create_dir(&trash).unwrap();
+
+        let fs_ci = entry_is_case_insensitive(&trash);
+        assert_eq!(entry_is_case_insensitive(&upper), fs_ci);
+        assert!(!entry_is_case_insensitive(&digits));
+        assert_eq!(
+            paths_are_case_insensitive(fixture.path(), &expand_path_keys(&upper)),
+            fs_ci
+        );
+
+        if !fs_ci {
+            let mixed = fixture.path().join("Tree");
+            let all_caps = fixture.path().join("TREE");
+            std::fs::create_dir(&mixed).unwrap();
+            std::fs::create_dir(&all_caps).unwrap();
+            // Distinct case-sensitive siblings with different inodes/file IDs must not alias.
+            assert!(!entry_is_case_insensitive(&mixed));
+            assert!(!entry_is_case_insensitive(&all_caps));
         }
     }
 }
