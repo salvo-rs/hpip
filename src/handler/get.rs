@@ -246,6 +246,7 @@ fn handle_nonexistent_get(
             salvo::http::header::CONTENT_TYPE,
             opened.mime.parse().unwrap(),
         );
+        apply_hosted_file_security_headers(res, config, &opened.mime);
         res.headers_mut()
             .insert(salvo::http::header::SERVER, USER_AGENT.parse().unwrap());
         let length = opened.metadata.len();
@@ -380,6 +381,7 @@ async fn serve_open_file(
             salvo::http::header::CONTENT_TYPE,
             mime_type.parse().unwrap(),
         );
+        apply_hosted_file_security_headers(res, config, &mime_type);
         res.headers_mut().insert(
             salvo::http::header::CONTENT_ENCODING,
             encoding_name(encoding).parse().unwrap(),
@@ -428,6 +430,7 @@ async fn serve_open_file(
         salvo::http::header::CONTENT_TYPE,
         mime_type.parse().unwrap(),
     );
+    apply_hosted_file_security_headers(res, config, &mime_type);
     res.headers_mut().insert(
         salvo::http::header::ETAG,
         format!("\"{}\"", etag).parse().unwrap(),
@@ -711,6 +714,7 @@ async fn handle_get_file_range(
         salvo::http::header::CONTENT_TYPE,
         mime_type.parse().unwrap(),
     );
+    apply_hosted_file_security_headers(res, config, mime_type);
     res.headers_mut().insert(
         salvo::http::header::CONTENT_RANGE,
         format!("bytes {}-{}/{}", from, to, flen).parse().unwrap(),
