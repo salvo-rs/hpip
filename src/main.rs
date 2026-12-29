@@ -15,7 +15,6 @@ mod shutdown_tests;
 #[cfg(test)]
 mod test_support;
 
-use std::hash::{BuildHasher, RandomState};
 use std::mem;
 use std::net::IpAddr;
 use std::process::exit;
@@ -58,7 +57,8 @@ async fn result_main() -> Result<(), Error> {
 
     let generated_auth_paths = opts.generate_path_auth.clone();
     for path in mem::take(&mut opts.generate_path_auth) {
-        opts.path_auth_data.insert(path, Some(generate_auth_data()));
+        opts.path_auth_data
+            .insert(path, Some(generate_auth_data()?));
     }
 
     let config = Arc::new(AppConfig::new(&opts));
@@ -313,30 +313,86 @@ impl DavHeaderHoop {
     }
 }
 
-/// Generate random username:password auth credentials.
-fn generate_auth_data() -> String {
-    const USERNAME_SET_LEN: usize =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".len();
+/// Generate random username:password auth credentials using the OS CSPRNG.
+fn generate_auth_data() -> Result<String, Error> {
+    const USERNAME_SET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     const PASSWORD_SET: &[u8] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789~!@#$%^&*()_+`-=[]{}|;',./<>?";
 
-    let rnd = RandomState::new();
-    let username_len = (rnd.hash_one((0u64, 0u64)) % (12 - 6) + 6) as usize;
-    let password_len = (rnd.hash_one((0u64, 1u64)) % (25 - 10) + 10) as usize;
+    struct RandomBytes {
+        buf: [u8; 64],
+        pos: usize,
+    }
+
+    impl RandomBytes {
+        fn new() -> Self {
+            Self {
+                buf: [0; 64],
+                pos: 64,
+            }
+        }
+
+        fn next_u8(&mut self) -> Result<u8, Error> {
+            if self.pos >= self.buf.len() {
+                getrandom::fill(&mut self.buf)
+                    .map_err(|e| Error(format!("Generating authentication credentials: {e}")))?;
+                self.pos = 0;
+            }
+            let byte = self.buf[self.pos];
+            self.pos += 1;
+            Ok(byte)
+        }
+
+        fn uniform_below(&mut self, upper_bound: usize) -> Result<usize, Error> {
+            debug_assert!((1..=256).contains(&upper_bound));
+            let upper = upper_bound as u16;
+            let threshold = 256 - (256 % upper);
+            loop {
+                let candidate = u16::from(self.next_u8()?);
+                if candidate < threshold {
+                    return Ok((candidate % upper) as usize);
+                }
+            }
+        }
+    }
+
+    let mut rng = RandomBytes::new();
+    let username_len = rng.uniform_below(12 - 6)? + 6;
+    let password_len = rng.uniform_below(25 - 10)? + 10;
 
     let mut res = String::with_capacity(username_len + 1 + password_len);
-    for b in 0..username_len {
-        res.push(
-            PASSWORD_SET[(rnd.hash_one((1u64, b as u64)) % (USERNAME_SET_LEN as u64)) as usize]
-                as char,
-        );
+    for _ in 0..username_len {
+        res.push(USERNAME_SET[rng.uniform_below(USERNAME_SET.len())?] as char);
     }
     res.push(':');
-    for b in 0..password_len {
-        res.push(
-            PASSWORD_SET[(rnd.hash_one((2u64, b as u64)) % (PASSWORD_SET.len() as u64)) as usize]
-                as char,
-        );
+    for _ in 0..password_len {
+        res.push(PASSWORD_SET[rng.uniform_below(PASSWORD_SET.len())?] as char);
     }
-    res
+    Ok(res)
+}
+
+#[cfg(test)]
+mod auth_gen_tests {
+    use super::*;
+
+    #[test]
+    fn generated_credentials_use_expected_charset_lengths_and_entropy() {
+        const USERNAME_SET: &[u8] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        const PASSWORD_SET: &[u8] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789~!@#$%^&*()_+`-=[]{}|;',./<>?";
+
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..32 {
+            let generated = generate_auth_data().unwrap();
+            let (user, pass) = generated.split_once(':').unwrap();
+            assert!((6..12).contains(&user.len()), "user len {}", user.len());
+            assert!((10..25).contains(&pass.len()), "pass len {}", pass.len());
+            assert!(user.bytes().all(|b| USERNAME_SET.contains(&b)));
+            assert!(pass.bytes().all(|b| PASSWORD_SET.contains(&b)));
+            assert!(!pass.contains(':'));
+            seen.insert(generated);
+        }
+        assert_eq!(seen.len(), 32);
+    }
 }

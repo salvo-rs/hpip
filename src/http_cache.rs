@@ -1,6 +1,5 @@
 use salvo::prelude::*;
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc2822;
 
 use crate::util::entity_tag::{EntityTagList, request_tag_field};
 use crate::util::http_date::request_date;
@@ -97,17 +96,25 @@ fn evaluate_preconditions(
 }
 
 pub fn range_matches(req: &Request, etag: &str, modified: OffsetDateTime) -> bool {
-    let Some(value) = req.headers().get("if-range") else {
+    let mut values = req.headers().get_all("if-range").iter();
+    let Some(value) = values.next() else {
         return true;
     };
+    if values.next().is_some() {
+        return false;
+    }
     let Ok(value) = value.to_str() else {
         return false;
     };
+    let value = value.trim_matches([' ', '\t']);
     if value.starts_with('"') {
         return value == etag;
     }
-    OffsetDateTime::parse(value, &Rfc2822)
-        .is_ok_and(|date| modified.unix_timestamp() == date.unix_timestamp())
+    if value.starts_with("W/") {
+        return false;
+    }
+    request_date(req, "if-range")
+        .is_some_and(|date| modified.unix_timestamp() == date.unix_timestamp())
 }
 
 #[cfg(test)]
@@ -857,7 +864,12 @@ mod tests {
             .await;
         let date = full.headers()["last-modified"].to_str().unwrap();
         let tag = full.headers()["etag"].to_str().unwrap();
-        for validator in [date.to_owned(), tag.to_owned()] {
+        for validator in [
+            date.to_owned(),
+            format!("  {date}\t "),
+            tag.to_owned(),
+            format!("\t {tag}  "),
+        ] {
             let mut response = TestClient::get("http://localhost/file.txt")
                 .add_header("Range", "bytes=0-2", true)
                 .add_header("If-Range", validator, true)
@@ -866,6 +878,14 @@ mod tests {
             assert_eq!(response.status_code, Some(StatusCode::PARTIAL_CONTENT));
             assert_eq!(response.take_string().await.unwrap(), "fix");
         }
+        let mut repeated = TestClient::get("http://localhost/file.txt")
+            .add_header("Range", "bytes=0-2", true)
+            .add_header("If-Range", tag, false)
+            .add_header("If-Range", tag, false)
+            .send(&service)
+            .await;
+        assert_eq!(repeated.status_code, Some(StatusCode::OK));
+        assert_eq!(repeated.take_string().await.unwrap(), "fixture");
         for validator in [
             "Wed, 01 Jan 2031 00:00:00 GMT".to_owned(),
             "Wed, 01 Jan 2020 00:00:00 GMT".to_owned(),

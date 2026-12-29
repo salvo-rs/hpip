@@ -110,6 +110,7 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
     res.status_code(StatusCode::OK);
     res.headers_mut()
         .insert("content-type", mime_type.parse().unwrap());
+    apply_hosted_file_security_headers(res, &config, &mime_type);
     if let Some(length) = length {
         res.headers_mut()
             .insert("content-length", length.to_string().parse().unwrap());

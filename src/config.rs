@@ -69,6 +69,13 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    /// Returns true if the user configured a custom response header with the given name.
+    pub fn has_additional_header(&self, name: &str) -> bool {
+        self.additional_headers
+            .iter()
+            .any(|(configured, _)| configured.eq_ignore_ascii_case(name))
+    }
+
     /// Returns true if a symlink should be denied access based on follow/sandbox settings.
     pub fn is_symlink_denied(&self, symlink: bool, path: &Path) -> bool {
         symlink

@@ -991,6 +991,7 @@ dependencies = [
  "clap",
  "colored",
  "flate2",
+ "getrandom 0.4.4",
  "libc",
  "local-ip-address",
  "mime",

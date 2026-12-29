@@ -111,6 +111,41 @@ pub fn guess_mime_type(
         })
 }
 
+/// Returns true when a served media type can execute active content in browsers.
+pub fn is_scriptable_mime(mime_type: &str) -> bool {
+    let Ok(parsed) = mime_type.parse::<mime::Mime>() else {
+        return false;
+    };
+    let essence = parsed.essence_str();
+    essence.eq_ignore_ascii_case("text/html")
+        || essence.eq_ignore_ascii_case("text/xml")
+        || essence.eq_ignore_ascii_case("application/xml")
+        || essence.eq_ignore_ascii_case("text/xsl")
+        || essence.eq_ignore_ascii_case("multipart/related")
+        || essence.eq_ignore_ascii_case("message/rfc822")
+        || parsed
+            .suffix()
+            .is_some_and(|suffix| suffix.as_str().eq_ignore_ascii_case("xml"))
+}
+
+/// Sandbox active document types served from disk when write mode is enabled,
+/// preventing uploaded HTML/SVG/XML documents from running scripts in the server origin.
+pub fn apply_hosted_file_security_headers(
+    res: &mut salvo::Response,
+    config: &crate::config::AppConfig,
+    mime_type: &str,
+) {
+    if config.writes_temp_dir.is_some()
+        && is_scriptable_mime(mime_type)
+        && !config.has_additional_header("content-security-policy")
+    {
+        res.headers_mut().insert(
+            salvo::http::header::CONTENT_SECURITY_POLICY,
+            "sandbox".parse().unwrap(),
+        );
+    }
+}
+
 // OS-specific implementations
 #[cfg(target_os = "windows")]
 pub fn is_device(_: &FileType) -> bool {
