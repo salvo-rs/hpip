@@ -26,18 +26,31 @@ pub struct FilesetData {
     pub files: Vec<RawFileData>,
 }
 
-fn get_raw_fs_metadata(path: &Path, config: &AppConfig) -> RawFileData {
-    let mime_type = guess_mime_type(path, &config.mime_type_overrides);
+fn get_raw_fs_metadata(
+    path: &Path,
+    metadata: Option<&std::fs::Metadata>,
+    config: &AppConfig,
+) -> RawFileData {
+    let owned_meta;
+    let meta = match metadata {
+        Some(m) => Some(m),
+        None => {
+            owned_meta = path.metadata().ok();
+            owned_meta.as_ref()
+        }
+    };
+    let mime_type = match meta {
+        Some(m) => guess_mime_type_with_metadata(path, m, &config.mime_type_overrides),
+        None => guess_mime_type(path, &config.mime_type_overrides),
+    };
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let modified = file_time_modified_p(path);
-    let metadata = path.metadata().ok();
-    let size = metadata
-        .as_ref()
-        .map(|m| file_length(m, &path))
-        .unwrap_or(0);
+    let modified = meta
+        .map(file_time_modified)
+        .unwrap_or_else(|| file_time_modified_p(path));
+    let size = meta.map(|m| file_length(m, &path)).unwrap_or(0);
 
     RawFileData {
         mime_type,
@@ -124,7 +137,7 @@ fn handle_rfsapi_snapshot(
     let is_file = is_actually_file(&metadata.file_type(), &req_p);
 
     let data = if is_file {
-        Some(raw_fs_file(config, &req_p, remote))
+        Some(raw_fs_file(config, &req_p, &metadata, remote))
     } else {
         raw_fs_dir(res, config, &req_p, remote, &url_path_raw)
     };
@@ -140,7 +153,12 @@ fn handle_rfsapi_snapshot(
     render_snapshot(res, &data);
 }
 
-fn raw_fs_file(config: &AppConfig, req_p: &Path, remote: &str) -> FilesetData {
+fn raw_fs_file(
+    config: &AppConfig,
+    req_p: &Path,
+    metadata: &std::fs::Metadata,
+    remote: &str,
+) -> FilesetData {
     log_msg(
         config.log,
         &format!(
@@ -154,7 +172,7 @@ fn raw_fs_file(config: &AppConfig, req_p: &Path, remote: &str) -> FilesetData {
         writes_supported: config.writes_temp_dir.is_some(),
         is_root: false,
         is_file: true,
-        files: vec![get_raw_fs_metadata(req_p, config)],
+        files: vec![get_raw_fs_metadata(req_p, Some(metadata), config)],
     }
 }
 
@@ -189,29 +207,32 @@ fn raw_fs_dir(
     };
     let files: Vec<RawFileData> = entries
         .into_iter()
-        .filter(|entry| !is_internal_name(&entry.file_name()))
-        .filter(|f| {
-            let fp = f.path();
-            let symlink = is_symlink(&fp);
-            !config.is_symlink_denied(symlink, &fp)
-        })
-        .map(|f| {
+        .filter_map(|f| {
+            let name = f.file_name();
+            if is_internal_name(&name) {
+                return None;
+            }
             let path = f.path();
-            let is_file = f
+            let symlink = f
                 .file_type()
-                .map(|ft| is_actually_file(&ft, &path))
-                .unwrap_or(false);
-            if is_file {
-                get_raw_fs_metadata(&path, config)
+                .map(|ft| ft.is_symlink())
+                .unwrap_or_else(|_| is_symlink(&path));
+            if config.is_symlink_denied(symlink, &path) {
+                return None;
+            }
+            let metadata = path.metadata().ok()?;
+            let is_file = is_actually_file(&metadata.file_type(), &path);
+            Some(if is_file {
+                get_raw_fs_metadata(&path, Some(&metadata), config)
             } else {
                 RawFileData {
                     mime_type: "text/directory".to_string(),
-                    name: f.file_name().to_string_lossy().into_owned(),
-                    last_modified: format_rfc3339(file_time_modified_p(&path)),
+                    name: name.to_string_lossy().into_owned(),
+                    last_modified: format_rfc3339(file_time_modified(&metadata)),
                     size: 0,
                     is_file: false,
                 }
-            }
+            })
         })
         .collect();
 
