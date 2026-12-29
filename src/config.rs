@@ -56,6 +56,7 @@ pub struct AppConfig {
     pub requests: std::sync::Arc<crate::request_lifecycle::RequestTracker>,
     accepting_blocking_jobs: AtomicBool,
     stopped_read_snapshots: tokio::sync::Notify,
+    pub(crate) in_flight_deletes: crate::util::write_conditions::InFlightDeletes,
     pub encoding_gates: [Mutex<()>; 64],
     pub cache_gen: RwLock<CacheT<Vec<u8>>>,
     pub cache_fs_files: RwLock<HashMap<String, blake3::Hash>>,
@@ -145,6 +146,7 @@ impl AppConfig {
             requests: Default::default(),
             accepting_blocking_jobs: AtomicBool::new(true),
             stopped_read_snapshots: tokio::sync::Notify::new(),
+            in_flight_deletes: Default::default(),
             encoding_gates: std::array::from_fn(|_| Mutex::new(())),
             cache_gen: Default::default(),
             cache_fs: Default::default(),
@@ -312,6 +314,7 @@ impl AppConfig {
         self.accepting_blocking_jobs
             .store(false, AtomicOrdering::SeqCst);
         self.stopped_read_snapshots.notify_waiters();
+        self.in_flight_deletes.notify_shutdown();
     }
 
     pub fn is_shutting_down(&self) -> bool {

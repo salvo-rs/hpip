@@ -14,7 +14,7 @@ use crate::config::{AppConfig, log_msg};
 use crate::util::webdav::*;
 #[cfg(test)]
 use crate::util::write_conditions::MUTATION_LOCK;
-use crate::util::write_conditions::{WriteConditions, mutation_transaction};
+use crate::util::write_conditions::{MutationGuard, WriteConditions, mutation_transaction};
 use crate::util::*;
 
 fn default_xml_parser_config() -> XmlParserConfig {
@@ -89,7 +89,9 @@ pub async fn handle_propfind(req: &mut Request, depot: &mut Depot, res: &mut Res
         return;
     }
 
-    if !req_p.exists() || config.is_symlink_denied(symlink, &req_p) {
+    if (!req_p.exists() && !config.in_flight_deletes.overlaps_path(&req_p))
+        || config.is_symlink_denied(symlink, &req_p)
+    {
         set_error(
             res,
             StatusCode::NOT_FOUND,
@@ -841,7 +843,7 @@ fn commit_proppatch(
         conditions,
         actionables,
         apply,
-        MUTATION_LOCK.blocking_lock(),
+        MutationGuard::blocking(config),
     )
 }
 
@@ -851,32 +853,42 @@ fn commit_proppatch_with_guard(
     conditions: &WriteConditions,
     actionables: &ProppatchActionables,
     apply: bool,
-    _guard: tokio::sync::MutexGuard<'static, ()>,
+    mut guard: MutationGuard<'_>,
 ) -> std::io::Result<Option<Response>> {
-    if let Some(response) = crate::hoops::auth::check_auth(req, config) {
-        return Ok(Some(response));
-    }
-    let segments: Vec<_> = req
-        .uri()
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let (path, symlink, invalid) = resolve_path(
-        &config.hosted_directory.1,
-        &segments,
-        config.follow_symlinks,
-    );
     let mut response = Response::new();
-    if invalid {
-        set_error(
-            &mut response,
-            StatusCode::BAD_REQUEST,
-            "400 Bad Request",
-            "Percent-encoding decoded to invalid UTF-8.",
+    let (path, symlink) = loop {
+        if let Some(response) = crate::hoops::auth::check_auth(req, config) {
+            return Ok(Some(response));
+        }
+        let segments: Vec<_> = req
+            .uri()
+            .path()
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (path, symlink, invalid) = resolve_path(
+            &config.hosted_directory.1,
+            &segments,
+            config.follow_symlinks,
         );
-        return Ok(Some(response));
-    }
+        if invalid {
+            set_error(
+                &mut response,
+                StatusCode::BAD_REQUEST,
+                "400 Bad Request",
+                "Percent-encoding decoded to invalid UTF-8.",
+            );
+            return Ok(Some(response));
+        }
+        match guard.wait_if_deleting(&[&path]) {
+            Ok(true) => continue,
+            Ok(false) => break (path, symlink),
+            Err(_) => {
+                response.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                return Ok(Some(response));
+            }
+        }
+    };
     if !path.exists() || config.is_symlink_denied(symlink, &path) {
         set_error(
             &mut response,
@@ -933,7 +945,9 @@ pub async fn handle_proppatch(req: &mut Request, depot: &mut Depot, res: &mut Re
         return;
     }
 
-    if !req_p.exists() || config.is_symlink_denied(symlink, &req_p) {
+    if (!req_p.exists() && !config.in_flight_deletes.overlaps_path(&req_p))
+        || config.is_symlink_denied(symlink, &req_p)
+    {
         set_error(
             res,
             StatusCode::NOT_FOUND,
@@ -1188,34 +1202,44 @@ fn commit_mkcol(
     config: &Arc<AppConfig>,
     conditions: &WriteConditions,
 ) -> std::io::Result<Response> {
-    commit_mkcol_with_guard(req, config, conditions, MUTATION_LOCK.blocking_lock())
+    commit_mkcol_with_guard(req, config, conditions, MutationGuard::blocking(config))
 }
 
 fn commit_mkcol_with_guard(
     req: &Request,
     config: &Arc<AppConfig>,
     conditions: &WriteConditions,
-    _guard: tokio::sync::MutexGuard<'static, ()>,
+    mut guard: MutationGuard<'_>,
 ) -> std::io::Result<Response> {
-    if let Some(response) = crate::hoops::auth::check_auth(req, config) {
-        return Ok(response);
-    }
-    let segments: Vec<_> = req
-        .uri()
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let (path, symlink, invalid) = resolve_path(
-        &config.hosted_directory.1,
-        &segments,
-        config.follow_symlinks,
-    );
     let mut response = Response::new();
-    if invalid {
-        response.status_code(StatusCode::BAD_REQUEST);
-        return Ok(response);
-    }
+    let (path, symlink) = loop {
+        if let Some(response) = crate::hoops::auth::check_auth(req, config) {
+            return Ok(response);
+        }
+        let segments: Vec<_> = req
+            .uri()
+            .path()
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (path, symlink, invalid) = resolve_path(
+            &config.hosted_directory.1,
+            &segments,
+            config.follow_symlinks,
+        );
+        if invalid {
+            response.status_code(StatusCode::BAD_REQUEST);
+            return Ok(response);
+        }
+        match guard.wait_if_deleting(&[&path]) {
+            Ok(true) => continue,
+            Ok(false) => break (path, symlink),
+            Err(_) => {
+                response.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                return Ok(response);
+            }
+        }
+    };
     if !path.parent().is_some_and(Path::is_dir) || config.is_symlink_denied(symlink, &path) {
         response.status_code(StatusCode::CONFLICT);
         return Ok(response);
@@ -1272,7 +1296,8 @@ pub async fn handle_mkcol(req: &mut Request, depot: &mut Depot, res: &mut Respon
         return;
     }
 
-    if !req_p.parent().map(|pp| pp.exists()).unwrap_or(true)
+    if (!req_p.parent().map(|pp| pp.exists()).unwrap_or(true)
+        && !config.in_flight_deletes.overlaps_path(&req_p))
         || config.is_symlink_denied(symlink, &req_p)
     {
         res.status_code(StatusCode::CONFLICT);
@@ -1372,7 +1397,7 @@ async fn handle_copy_move(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
 #[cfg(test)]
 fn copy_move_work(req: &mut Request, config: &Arc<AppConfig>, res: &mut Response, is_move: bool) {
-    copy_move_work_with_guard(req, config, res, is_move, MUTATION_LOCK.blocking_lock());
+    copy_move_work_with_guard(req, config, res, is_move, MutationGuard::blocking(config));
 }
 
 fn copy_move_work_with_guard(
@@ -1380,83 +1405,103 @@ fn copy_move_work_with_guard(
     config: &Arc<AppConfig>,
     res: &mut Response,
     is_move: bool,
-    _guard: tokio::sync::MutexGuard<'static, ()>,
+    mut guard: MutationGuard<'_>,
 ) {
     // Authorization, type/depth checks, and path resolution describe the same
     // namespace that will be changed, including every collection member.
-    if let Some(resp) = crate::hoops::auth::check_auth(req, config) {
-        *res = resp;
-        return;
-    }
+    let (url_path_raw, req_p, symlink, dest_path_str, dest_p, dest_symlink) = loop {
+        if let Some(resp) = crate::hoops::auth::check_auth(req, config) {
+            *res = resp;
+            return;
+        }
 
-    let url_path_raw = req.uri().path().to_string();
-    let segments: Vec<&str> = url_path_raw.split('/').filter(|s| !s.is_empty()).collect();
-    let (req_p, symlink, url_err) = resolve_path(
-        &config.hosted_directory.1,
-        &segments,
-        config.follow_symlinks,
-    );
-
-    if url_err {
-        set_error(
-            res,
-            StatusCode::BAD_REQUEST,
-            "400 Bad Request",
-            "Percent-encoding decoded to invalid UTF-8.",
+        let url_path_raw = req.uri().path().to_string();
+        let segments: Vec<&str> = url_path_raw.split('/').filter(|s| !s.is_empty()).collect();
+        let (req_p, symlink, url_err) = resolve_path(
+            &config.hosted_directory.1,
+            &segments,
+            config.follow_symlinks,
         );
-        return;
-    }
 
-    // Parse Destination header
-    let dest_url = match req
-        .headers()
-        .get("Destination")
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(d) => d.to_string(),
-        None => {
+        if url_err {
             set_error(
                 res,
                 StatusCode::BAD_REQUEST,
                 "400 Bad Request",
-                "Destination URL invalid or nonexistent.",
+                "Percent-encoding decoded to invalid UTF-8.",
             );
             return;
         }
-    };
 
-    let Some(dest_path_str) = local_destination_path(req, &dest_url) else {
-        set_error(
-            res,
-            StatusCode::BAD_REQUEST,
-            "400 Bad Request",
-            "Destination must be a local resource URL without a query.",
-        );
-        return;
-    };
-    if let Some(response) = crate::hoops::auth::check_auth_path(req, config, &dest_path_str) {
-        *res = response;
-        return;
-    }
-    let dest_segments: Vec<&str> = dest_path_str
-        .split('/')
-        .filter(|s: &&str| !s.is_empty())
-        .collect();
-    let (dest_p, dest_symlink, dest_url_err) = resolve_path(
-        &config.hosted_directory.1,
-        &dest_segments,
-        config.follow_symlinks,
-    );
+        // Parse Destination header
+        let dest_url = match req
+            .headers()
+            .get("Destination")
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(d) => d.to_string(),
+            None => {
+                set_error(
+                    res,
+                    StatusCode::BAD_REQUEST,
+                    "400 Bad Request",
+                    "Destination URL invalid or nonexistent.",
+                );
+                return;
+            }
+        };
 
-    if dest_url_err {
-        set_error(
-            res,
-            StatusCode::BAD_REQUEST,
-            "400 Bad Request",
-            "Percent-encoding decoded destination to invalid UTF-8.",
+        let Some(dest_path_str) = local_destination_path(req, &dest_url) else {
+            set_error(
+                res,
+                StatusCode::BAD_REQUEST,
+                "400 Bad Request",
+                "Destination must be a local resource URL without a query.",
+            );
+            return;
+        };
+        if let Some(response) = crate::hoops::auth::check_auth_path(req, config, &dest_path_str) {
+            *res = response;
+            return;
+        }
+        let dest_segments: Vec<&str> = dest_path_str
+            .split('/')
+            .filter(|s: &&str| !s.is_empty())
+            .collect();
+        let (dest_p, dest_symlink, dest_url_err) = resolve_path(
+            &config.hosted_directory.1,
+            &dest_segments,
+            config.follow_symlinks,
         );
-        return;
-    }
+
+        if dest_url_err {
+            set_error(
+                res,
+                StatusCode::BAD_REQUEST,
+                "400 Bad Request",
+                "Percent-encoding decoded destination to invalid UTF-8.",
+            );
+            return;
+        }
+
+        match guard.wait_if_deleting(&[&req_p, &dest_p]) {
+            Ok(true) => continue,
+            Ok(false) => {
+                break (
+                    url_path_raw,
+                    req_p,
+                    symlink,
+                    dest_path_str,
+                    dest_p,
+                    dest_symlink,
+                );
+            }
+            Err(_) => {
+                res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                return;
+            }
+        }
+    };
 
     let (depth, overwrite) = match (
         control_header(req, "Depth", Depth::Infinity, Depth::parse),
@@ -1514,7 +1559,9 @@ fn copy_move_work_with_guard(
         return;
     }
 
-    if !req_p.exists() || config.is_symlink_denied(symlink, &req_p) {
+    if (!req_p.exists() && !config.in_flight_deletes.overlaps_path(&req_p))
+        || config.is_symlink_denied(symlink, &req_p)
+    {
         set_error(
             res,
             StatusCode::NOT_FOUND,
