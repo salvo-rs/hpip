@@ -1558,6 +1558,7 @@ mod streaming_tests {
         }
         #[cfg(windows)]
         {
+            let target: std::path::PathBuf = target.components().collect();
             std::os::windows::fs::symlink_file(target, link).is_ok()
         }
     }
