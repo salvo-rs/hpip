@@ -1,4 +1,6 @@
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use salvo::prelude::*;
 
@@ -17,11 +19,42 @@ fn commit_delete(
     commit_delete_with_guard(req, config, conditions, MUTATION_LOCK.blocking_lock())
 }
 
+fn stage_directory_trash(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    static NEXT_DELETE: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("directory has no parent"))?;
+    loop {
+        let trash = parent.join(format!(
+            ".hpip-internal-delete-{}-{}",
+            std::process::id(),
+            NEXT_DELETE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match crate::util::namespace::rename_no_replace(path, &trash) {
+            Ok(()) => return Ok(trash),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn commit_delete_with_guard(
     req: &Request,
     config: &Arc<AppConfig>,
     conditions: &WriteConditions,
-    _guard: tokio::sync::MutexGuard<'static, ()>,
+    guard: tokio::sync::MutexGuard<'static, ()>,
+) -> std::io::Result<Response> {
+    commit_delete_with_remover(req, config, conditions, guard, |path| {
+        std::fs::remove_dir_all(path)
+    })
+}
+
+fn commit_delete_with_remover(
+    req: &Request,
+    config: &Arc<AppConfig>,
+    conditions: &WriteConditions,
+    guard: tokio::sync::MutexGuard<'static, ()>,
+    remove_dir: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
 ) -> std::io::Result<Response> {
     if let Some(response) = crate::hoops::auth::check_auth(req, config) {
         return Ok(response);
@@ -43,6 +76,7 @@ fn commit_delete_with_guard(
         response.status_code(StatusCode::NOT_FOUND);
         return Ok(response);
     }
+    let symlink_meta = std::fs::symlink_metadata(&path)?;
     let metadata = path.metadata()?;
     let is_file = is_actually_file(&metadata.file_type(), &path);
     if !is_file
@@ -56,8 +90,21 @@ fn commit_delete_with_guard(
     }
     if is_file {
         std::fs::remove_file(&path)?;
+    } else if !segments.is_empty() && !symlink_meta.file_type().is_symlink() {
+        match stage_directory_trash(&path) {
+            Ok(trash) => {
+                // The target is already atomically detached under a hidden internal
+                // name; release the namespace lock before unlinking its tree.
+                drop(guard);
+                remove_dir(&trash)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                remove_dir(&path)?;
+            }
+            Err(error) => return Err(error),
+        }
     } else {
-        std::fs::remove_dir_all(&path)?;
+        remove_dir(&path)?;
     }
     response.status_code(StatusCode::NO_CONTENT);
     Ok(response)
@@ -252,7 +299,42 @@ mod commit_tests {
                     std::fs::read(active.join("private")).unwrap(),
                     b"collection member"
                 );
+            } else {
+                assert!(
+                    std::fs::read_dir(fixture.path())
+                        .unwrap()
+                        .all(|entry| !is_internal_name(&entry.unwrap().file_name()))
+                );
             }
         }
+    }
+
+    #[test]
+    fn directory_delete_detaches_to_internal_trash_and_unlinks_outside_mutation_lock() {
+        let fixture = TestDir::new();
+        let target = fixture.path().join("tree");
+        std::fs::create_dir_all(target.join("nested")).unwrap();
+        std::fs::write(target.join("nested/file.txt"), b"payload").unwrap();
+        let config = config(fixture.path(), &["-w"]);
+        let snapshot =
+            RequestBuilder::new("http://localhost/tree", salvo::http::Method::DELETE).build();
+
+        let response = commit_delete_with_remover(
+            &snapshot,
+            &config,
+            &WriteConditions::default(),
+            MUTATION_LOCK.blocking_lock(),
+            |trash| {
+                assert!(!target.exists());
+                assert!(is_internal_name(trash.file_name().unwrap()));
+                // Reacquiring MUTATION_LOCK on the same thread proves `guard` was
+                // already dropped before the recursive directory removal runs.
+                let _reacquired = MUTATION_LOCK.blocking_lock();
+                std::fs::remove_dir_all(trash)
+            },
+        )
+        .unwrap();
+        assert_eq!(response.status_code, Some(StatusCode::NO_CONTENT));
+        assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 0);
     }
 }

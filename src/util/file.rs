@@ -16,16 +16,20 @@ pub fn is_actually_file<P: AsRef<Path>>(tp: &FileType, p: P) -> bool {
 
 /// Detect NUL or invalid UTF-8 in a bounded sample, completing a trailing character.
 pub fn file_binary<P: AsRef<Path>>(path: P) -> bool {
-    file_binary_impl(path.as_ref())
-}
-
-fn file_binary_impl(path: &Path) -> bool {
+    let path = path.as_ref();
     let Ok(metadata) = path.metadata() else {
         return true;
     };
+    file_binary_with_metadata(path, &metadata)
+}
+
+pub fn file_binary_with_metadata(path: &Path, metadata: &Metadata) -> bool {
     // Do not open special files just to sniff their content: opening a FIFO can block.
     if is_device(&metadata.file_type()) {
         return true;
+    }
+    if metadata.len() == 0 {
+        return false;
     }
     let Ok(mut file) = File::open(path) else {
         return true;
@@ -68,23 +72,46 @@ fn file_binary_impl(path: &Path) -> bool {
 
 /// Get the suffix for the icon to use to represent the given file.
 pub fn file_icon_suffix<P: AsRef<Path>>(f: P, is_file: bool) -> &'static str {
-    if is_file {
-        let mime = mime_guess::from_path(&f).first();
-        match mime {
-            Some(ref m) if m.type_() == mime::IMAGE || m.type_() == mime::VIDEO => "_image",
-            Some(ref m) if m.type_() == mime::TEXT => "_text",
-            Some(ref m) if m.type_() == mime::APPLICATION => "_binary",
-            None => {
-                if file_binary(&f) {
-                    ""
-                } else {
-                    "_text"
-                }
+    let path = f.as_ref();
+    if !is_file {
+        return "";
+    }
+    match mime_infer::from_last_extension(path).first_raw() {
+        Some(m) if m.starts_with("image/") || m.starts_with("video/") => "_image",
+        Some(m) if m.starts_with("text/") => "_text",
+        Some(m) if m.starts_with("application/") => "_binary",
+        None => {
+            if file_binary(path) {
+                ""
+            } else {
+                "_text"
             }
-            _ => "",
         }
-    } else {
-        ""
+        _ => "",
+    }
+}
+
+/// Like `file_icon_suffix`, reusing already-queried file metadata when sniffing is needed.
+pub fn file_icon_suffix_with_metadata(
+    path: &Path,
+    metadata: &Metadata,
+    is_file: bool,
+) -> &'static str {
+    if !is_file {
+        return "";
+    }
+    match mime_infer::from_last_extension(path).first_raw() {
+        Some(m) if m.starts_with("image/") || m.starts_with("video/") => "_image",
+        Some(m) if m.starts_with("text/") => "_text",
+        Some(m) if m.starts_with("application/") => "_binary",
+        None => {
+            if file_binary_with_metadata(path, metadata) {
+                ""
+            } else {
+                "_text"
+            }
+        }
+        _ => "",
     }
 }
 
@@ -99,11 +126,35 @@ pub fn guess_mime_type(
         return override_mime.clone();
     }
 
-    mime_guess::from_path(req_p)
-        .first()
-        .map(|m| m.to_string())
+    mime_infer::from_last_extension(req_p)
+        .first_raw()
+        .map(str::to_owned)
         .unwrap_or_else(|| {
             if file_binary(req_p) {
+                "application/octet-stream".to_string()
+            } else {
+                "text/plain".to_string()
+            }
+        })
+}
+
+/// Like `guess_mime_type`, reusing already-queried file metadata when sniffing is needed.
+pub fn guess_mime_type_with_metadata(
+    req_p: &Path,
+    metadata: &Metadata,
+    overrides: &std::collections::BTreeMap<std::ffi::OsString, String>,
+) -> String {
+    let ext = req_p.extension().unwrap_or(OsStr::new(""));
+
+    if let Some(override_mime) = overrides.get(ext) {
+        return override_mime.clone();
+    }
+
+    mime_infer::from_last_extension(req_p)
+        .first_raw()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if file_binary_with_metadata(req_p, metadata) {
                 "application/octet-stream".to_string()
             } else {
                 "text/plain".to_string()

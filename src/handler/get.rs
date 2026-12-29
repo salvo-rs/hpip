@@ -39,16 +39,7 @@ pub async fn handle_get(req: &mut Request, depot: &mut Depot, res: &mut Response
             super::archive::serve_archive(req, res, &config, kind, media).await;
         }
         GetSnapshot::File(opened) => {
-            serve_open_file(
-                req,
-                res,
-                &config,
-                &opened.path,
-                tokio::fs::File::from_std(opened.source),
-                opened.mime,
-                false,
-            )
-            .await;
+            serve_open_file(req, res, &config, opened).await;
         }
         GetSnapshot::Directory => {
             match super::read_snapshot::run_metadata(
@@ -275,33 +266,19 @@ fn handle_nonexistent_get(
     res.render(Text::Html(body));
 }
 
+const INLINE_IDENTITY_LIMIT: u64 = 64 * 1024;
+
 async fn serve_open_file(
     req: &mut Request,
     res: &mut Response,
     config: &Arc<AppConfig>,
-    req_p: &Path,
-    mut file: tokio::fs::File,
-    mime_type: String,
-    is_404: bool,
+    opened: super::read_snapshot::OpenedFile,
 ) {
+    let req_p = opened.path.as_path();
+    let metadata = opened.metadata;
+    let mut file = tokio::fs::File::from_std(opened.source);
+    let mime_type = opened.mime;
     let remote = req.remote_addr().to_string();
-
-    let metadata = match file.metadata().await {
-        Ok(m) => m,
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                res.status_code(StatusCode::FORBIDDEN);
-                res.render(Text::Html(error_html(
-                    "403 Forbidden",
-                    "Access denied.",
-                    "",
-                )));
-            } else {
-                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-            return;
-        }
-    };
 
     let etag = match file_etag(&metadata, &file) {
         Ok(etag) => etag,
@@ -315,15 +292,14 @@ async fn serve_open_file(
     let encoding = file_encoding_candidate(req, config, req_p, flen);
     let identity_allowed =
         request_accept_encoding(req).is_none_or(|accept| identity_acceptable(&accept));
-    if !is_404 && encoding.is_none() && !identity_allowed {
+    if encoding.is_none() && !identity_allowed {
         res.status_code(StatusCode::NOT_ACCEPTABLE);
         return;
     }
 
     // Byte ranges currently cover identity files only. Ignore Range when a
     // coding was selected instead of changing the representation or its validator.
-    if !is_404
-        && encoding.is_none()
+    if encoding.is_none()
         && let Some(range) = req
             .headers()
             .get(salvo::http::header::RANGE)
@@ -368,14 +344,10 @@ async fn serve_open_file(
             encoded_file_job(config, &file, req_p, &etag, encoding, &remote).await
     {
         let response_etag = format!("\"{}-{}\"", etag, encoding_name(encoding));
-        if !is_404 && crate::http_cache::preconditions(req, res, Some(&response_etag), modified) {
+        if crate::http_cache::preconditions(req, res, Some(&response_etag), modified) {
             return;
         }
-        res.status_code(if is_404 {
-            StatusCode::NOT_FOUND
-        } else {
-            StatusCode::OK
-        });
+        res.status_code(StatusCode::OK);
         res.headers_mut().insert(
             salvo::http::header::CONTENT_TYPE,
             mime_type.parse().unwrap(),
@@ -405,25 +377,34 @@ async fn serve_open_file(
     // Serve file without encoding
     // Negotiation failure takes precedence over both validators and Range.
     // A rejected/failed compression job can also leave identity as the only result.
-    if !is_404 && !identity_allowed {
+    if !identity_allowed {
         res.status_code(StatusCode::NOT_ACCEPTABLE);
         return;
     }
-    if !is_404
-        && crate::http_cache::preconditions(req, res, Some(&format!("\"{}\"", etag)), modified)
-    {
+    if crate::http_cache::preconditions(req, res, Some(&format!("\"{}\"", etag)), modified) {
         return;
     }
-    if file.seek(std::io::SeekFrom::Start(0)).await.is_err() {
+    if encoding.is_some() && file.seek(std::io::SeekFrom::Start(0)).await.is_err() {
         res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
         return;
     }
 
-    res.status_code(if is_404 {
-        StatusCode::NOT_FOUND
+    let inline_bytes = if !is_device(&metadata.file_type()) && flen <= INLINE_IDENTITY_LIMIT {
+        if flen == 0 {
+            Some(salvo::hyper::body::Bytes::new())
+        } else {
+            let mut buf = vec![0u8; flen as usize];
+            if file.read_exact(&mut buf).await.is_err() {
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                return;
+            }
+            Some(salvo::hyper::body::Bytes::from(buf))
+        }
     } else {
-        StatusCode::OK
-    });
+        None
+    };
+
+    res.status_code(StatusCode::OK);
     res.headers_mut().insert(
         salvo::http::header::CONTENT_TYPE,
         mime_type.parse().unwrap(),
@@ -444,7 +425,11 @@ async fn serve_open_file(
     );
     res.headers_mut()
         .insert(salvo::http::header::SERVER, USER_AGENT.parse().unwrap());
-    stream_file(res, file, flen);
+    if let Some(bytes) = inline_bytes {
+        res.body(salvo::http::ResBody::Once(bytes));
+    } else {
+        stream_file(res, file, flen);
+    }
 }
 
 pub(super) fn file_encoding_candidate(
@@ -508,9 +493,10 @@ pub(super) async fn encoded_file_job(
     let etag = etag.to_owned();
     let remote = remote.to_owned();
     config
-        .spawn_blocking(move || {
+        .spawn_encode(move || {
             try_encoded_file(&work_config, &mut source, &path, &etag, encoding, &remote)
-        })?
+        })
+        .await?
         .await
         .ok()
         .flatten()
@@ -1007,9 +993,16 @@ fn snapshot_listing(config: &AppConfig, entries: Vec<std::fs::DirEntry>) -> Vec<
     entries
         .into_iter()
         .filter_map(|entry| {
-            let path = entry.path();
             let name = entry.file_name();
-            if is_internal_name(&name) || config.is_symlink_denied(is_symlink(&path), &path) {
+            if is_internal_name(&name) {
+                return None;
+            }
+            let path = entry.path();
+            let symlink = entry
+                .file_type()
+                .map(|ft| ft.is_symlink())
+                .unwrap_or_else(|_| is_symlink(&path));
+            if config.is_symlink_denied(symlink, &path) {
                 return None;
             }
             let metadata = path.metadata().ok()?;
@@ -1019,7 +1012,7 @@ fn snapshot_listing(config: &AppConfig, entries: Vec<std::fs::DirEntry>) -> Vec<
                 name: name.to_string_lossy().into_owned(),
                 len: file_length(&metadata, &path),
                 modified: file_time_modified(&metadata),
-                icon: file_icon_suffix(&path, is_file),
+                icon: file_icon_suffix_with_metadata(&path, &metadata, is_file),
             })
         })
         .collect()
@@ -1487,6 +1480,82 @@ mod range_tests {
         assert!(response.body.is_channel());
         assert_eq!(response.take_bytes(None).await.unwrap().as_ref(), data);
     }
+
+    #[tokio::test]
+    async fn small_identity_files_use_once_bodies_and_encode_saturation_keeps_listings_alive() {
+        let dir = crate::test_support::TestDir::new();
+        std::fs::write(dir.path().join("empty.txt"), b"").unwrap();
+        std::fs::write(dir.path().join("small.txt"), b"inline payload").unwrap();
+        std::fs::write(
+            dir.path().join("compressible.txt"),
+            "compressible line\n".repeat(400),
+        )
+        .unwrap();
+        let config = crate::test_support::config(dir.path(), &["-w", "-d"]);
+        let service = Service::new(crate::build_router(config.clone()));
+
+        for (name, expected) in [
+            ("empty.txt", &b""[..]),
+            ("small.txt", &b"inline payload"[..]),
+        ] {
+            let mut response = TestClient::get(format!("http://localhost/{name}"))
+                .send(&service)
+                .await;
+            assert_eq!(response.status_code, Some(StatusCode::OK));
+            assert!(
+                !response.body.is_channel(),
+                "{name} should use ResBody::Once"
+            );
+            assert_eq!(
+                response.headers()["content-length"],
+                expected.len().to_string()
+            );
+            assert_eq!(response.take_bytes(None).await.unwrap().as_ref(), expected);
+        }
+
+        // Saturating all encode_jobs slots must not starve directory listings, JSON metadata,
+        // WebDAV PROPFIND, mutations, or identity fallback GETs.
+        let _encodes = config
+            .encode_jobs
+            .clone()
+            .acquire_many_owned(4)
+            .await
+            .unwrap();
+        let listing = TestClient::get("http://localhost/").send(&service).await;
+        assert_eq!(listing.status_code, Some(StatusCode::OK));
+        let json = TestClient::get("http://localhost/")
+            .add_header("Accept", "application/json", true)
+            .send(&service)
+            .await;
+        assert_eq!(json.status_code, Some(StatusCode::OK));
+        let propfind =
+            salvo::test::RequestBuilder::new("http://localhost/", "PROPFIND".parse().unwrap())
+                .add_header("Depth", "1", true)
+                .send(&service)
+                .await;
+        assert_eq!(propfind.status_code, Some(StatusCode::MULTI_STATUS));
+        let mkcol = salvo::test::RequestBuilder::new(
+            "http://localhost/created-under-encode-load",
+            "MKCOL".parse().unwrap(),
+        )
+        .send(&service)
+        .await;
+        assert_eq!(mkcol.status_code, Some(StatusCode::CREATED));
+        let mut fallback = TestClient::get("http://localhost/compressible.txt")
+            .add_header("Accept-Encoding", "br, gzip", true)
+            .send(&service)
+            .await;
+        assert_eq!(fallback.status_code, Some(StatusCode::OK));
+        assert!(!fallback.headers().contains_key("content-encoding"));
+        assert!(!fallback.body.is_channel());
+        assert!(
+            fallback
+                .take_string()
+                .await
+                .unwrap()
+                .starts_with("compressible line\n")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1672,11 +1741,9 @@ mod snapshot_tests {
                 b"a longer replacement that must not be mixed into the response",
             )
             .unwrap();
-            let opened = tokio::fs::File::open(&path).await.unwrap();
-            let tag = format!(
-                "\"{}\"",
-                file_etag(&opened.metadata().await.unwrap(), &opened).unwrap()
-            );
+            let opened = std::fs::File::open(&path).unwrap();
+            let metadata = opened.metadata().unwrap();
+            let tag = format!("\"{}\"", file_etag(&metadata, &opened).unwrap());
             std::fs::rename(&replacement, &path).unwrap();
             let mut request = TestClient::get("http://localhost/data.txt").build();
             if let Some(range) = range {
@@ -1692,10 +1759,12 @@ mod snapshot_tests {
                 &mut request,
                 &mut response,
                 &config,
-                &path,
-                opened,
-                "text/plain".into(),
-                false,
+                super::super::read_snapshot::OpenedFile {
+                    path: path.clone(),
+                    source: opened,
+                    metadata,
+                    mime: "text/plain".into(),
+                },
             )
             .await;
             assert_eq!(response.headers()["etag"], tag);

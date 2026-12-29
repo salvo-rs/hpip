@@ -21,14 +21,16 @@ pub(crate) async fn mutation_transaction<R: Send + 'static>(
     let (cancel_on_drop, mut cancelled) = tokio::sync::oneshot::channel::<()>();
     let runtime = tokio::runtime::Handle::current();
     let work_config = config.clone();
-    let job = config.spawn_blocking(move || {
-        let guard = runtime.block_on(mutation_guard(
-            &work_config,
-            &mut cancelled,
-            MUTATION_LOCK.lock(),
-        ))?;
-        Some(work(guard))
-    })?;
+    let job = config
+        .spawn_blocking_queued(move || {
+            let guard = runtime.block_on(mutation_guard(
+                &work_config,
+                &mut cancelled,
+                MUTATION_LOCK.lock(),
+            ))?;
+            Some(work(guard))
+        })
+        .await?;
     let result = job.await;
     drop(cancel_on_drop);
     match result {

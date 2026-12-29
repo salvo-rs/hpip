@@ -420,14 +420,14 @@ pub(super) async fn serve_archive(
     };
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut writer = ArchiveWriter {
+        let mut writer = ArchiveWriter::new(
             sender,
             runtime,
-            started: Instant::now(),
-            stall_timeout: Duration::from_secs(30),
-            total_timeout: Duration::from_secs(15 * 60),
-            authority: SourceAuthority::Request(Box::new(authority)),
-        };
+            Instant::now(),
+            Duration::from_secs(30),
+            Duration::from_secs(15 * 60),
+            SourceAuthority::Request(Box::new(authority)),
+        );
         let result = match archive_type {
             ArchiveType::Tar => write_tar_body(&req_p, &mut writer),
             ArchiveType::Zip => write_zip_body(&req_p, allow_encoding, &mut writer),
@@ -438,8 +438,11 @@ pub(super) async fn serve_archive(
     });
 }
 
+const ARCHIVE_BUFFER_SIZE: usize = 64 * 1024;
+
 /// Bridge synchronous archive writers to a backpressured response channel.
-/// A failed send stops traversal when the client disconnects.
+/// Coalesces small header and entry writes into 64 KiB chunks before crossing
+/// into the async runtime, while stopping traversal if the client disconnects.
 struct ArchiveWriter {
     sender: salvo::http::body::BodySender,
     runtime: tokio::runtime::Handle,
@@ -447,6 +450,7 @@ struct ArchiveWriter {
     stall_timeout: Duration,
     total_timeout: Duration,
     authority: SourceAuthority,
+    buffer: Vec<u8>,
 }
 
 enum SourceAuthority {
@@ -623,6 +627,51 @@ impl ArchiveOutput for ArchiveWriter {
 }
 
 impl ArchiveWriter {
+    fn new(
+        sender: salvo::http::body::BodySender,
+        runtime: tokio::runtime::Handle,
+        started: Instant,
+        stall_timeout: Duration,
+        total_timeout: Duration,
+        authority: SourceAuthority,
+    ) -> Self {
+        Self {
+            sender,
+            runtime,
+            started,
+            stall_timeout,
+            total_timeout,
+            authority,
+            buffer: Vec::with_capacity(ARCHIVE_BUFFER_SIZE),
+        }
+    }
+
+    fn check_ready(&self) -> IoResult<Duration> {
+        let remaining = self.total_timeout.saturating_sub(self.started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "archive output deadline exceeded",
+            ));
+        }
+        if self.sender.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "archive receiver closed",
+            ));
+        }
+        Ok(self.stall_timeout.min(remaining))
+    }
+
+    fn send_chunk(&mut self, chunk: Vec<u8>) -> IoResult<()> {
+        let timeout = self.check_ready()?;
+        self.runtime.block_on(async {
+            tokio::time::timeout(timeout, self.sender.send_data(chunk))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "archive output stalled"))?
+        })
+    }
+
     fn member_until(&self, path: &Path, deadline: tokio::time::Instant) -> IoResult<ArchiveMember> {
         self.runtime.block_on(async {
             let wait = crate::util::write_conditions::MUTATION_LOCK.lock();
@@ -676,25 +725,26 @@ impl Write for ArchiveWriter {
         if bytes.is_empty() {
             return Ok(0);
         }
-        let count = bytes.len().min(64 * 1024);
-        let remaining = self.total_timeout.saturating_sub(self.started.elapsed());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "archive output deadline exceeded",
-            ));
+        self.check_ready()?;
+        if self.buffer.is_empty() && bytes.len() >= ARCHIVE_BUFFER_SIZE {
+            self.send_chunk(bytes[..ARCHIVE_BUFFER_SIZE].to_vec())?;
+            return Ok(ARCHIVE_BUFFER_SIZE);
         }
-        let timeout = self.stall_timeout.min(remaining);
-        self.runtime.block_on(async {
-            tokio::time::timeout(timeout, self.sender.send_data(bytes[..count].to_vec()))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "archive output stalled"))?
-        })?;
+        let space = ARCHIVE_BUFFER_SIZE - self.buffer.len();
+        let count = bytes.len().min(space);
+        self.buffer.extend_from_slice(&bytes[..count]);
+        if self.buffer.len() == ARCHIVE_BUFFER_SIZE {
+            self.flush()?;
+        }
         Ok(count)
     }
 
     fn flush(&mut self) -> IoResult<()> {
-        Ok(())
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.buffer, Vec::with_capacity(ARCHIVE_BUFFER_SIZE));
+        self.send_chunk(chunk)
     }
 }
 
@@ -755,7 +805,9 @@ fn write_tar_body<W: ArchiveOutput>(path: &Path, output: W) -> IoResult<W> {
         append_tar_member(&mut tar, relative_path, member)?;
     }
 
-    tar.into_inner()
+    let mut output = tar.into_inner()?;
+    output.flush()?;
+    Ok(output)
 }
 
 fn append_tar_member<W: Write>(
@@ -919,8 +971,9 @@ fn write_zip_body<W: ArchiveOutput>(path: &Path, allow_encoding: bool, output: W
         }
     }
 
-    let stream_writer = zip.finish()?;
-    Ok(stream_writer.into_inner())
+    let mut output = zip.finish()?.into_inner();
+    output.flush()?;
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -935,18 +988,18 @@ mod streaming_tests {
         std::fs::write(&path, b"fixture").unwrap();
         let guard = crate::util::write_conditions::MUTATION_LOCK.lock().await;
         let mut response = Response::new();
-        let writer = ArchiveWriter {
-            sender: response.channel(),
-            runtime: tokio::runtime::Handle::current(),
-            started: Instant::now(),
-            stall_timeout: if disconnect {
+        let writer = ArchiveWriter::new(
+            response.channel(),
+            tokio::runtime::Handle::current(),
+            Instant::now(),
+            if disconnect {
                 Duration::from_secs(2)
             } else {
                 Duration::from_millis(10)
             },
-            total_timeout: Duration::from_secs(10),
-            authority: SourceAuthority::Unchecked,
-        };
+            Duration::from_secs(10),
+            SourceAuthority::Unchecked,
+        );
         let (entered, ready) = std::sync::mpsc::channel();
         // Anchor expiry in the caller so delayed worker scheduling cannot give
         // this test a fresh stall interval after the namespace was released.
@@ -1171,14 +1224,14 @@ mod streaming_tests {
             let permit = config.reserve_archive_job().unwrap();
             let guard = crate::util::write_conditions::MUTATION_LOCK.lock().await;
             let mut response = Response::new();
-            let writer = ArchiveWriter {
-                sender: response.channel(),
-                runtime: tokio::runtime::Handle::current(),
-                started: Instant::now(),
-                stall_timeout: Duration::from_millis(100),
-                total_timeout: Duration::from_secs(2),
-                authority: SourceAuthority::Unchecked,
-            };
+            let writer = ArchiveWriter::new(
+                response.channel(),
+                tokio::runtime::Handle::current(),
+                Instant::now(),
+                Duration::from_millis(100),
+                Duration::from_secs(2),
+                SourceAuthority::Unchecked,
+            );
             let path = path.clone();
             let job = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -1241,18 +1294,18 @@ mod streaming_tests {
         .unwrap();
         for zip in [false, true] {
             let mut response = Response::new();
-            let writer = ArchiveWriter {
-                sender: response.channel(),
-                runtime: tokio::runtime::Handle::current(),
-                started: Instant::now(),
-                stall_timeout: Duration::from_secs(5),
-                total_timeout: Duration::from_secs(10),
-                authority: SourceAuthority::Request(Box::new(authority(
+            let writer = ArchiveWriter::new(
+                response.channel(),
+                tokio::runtime::Handle::current(),
+                Instant::now(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                SourceAuthority::Request(Box::new(authority(
                     fixture.path(),
                     "/",
                     crate::test_support::config(fixture.path(), &[]),
                 ))),
-            };
+            );
             let path = fixture.path().to_path_buf();
             let job = tokio::task::spawn_blocking(move || {
                 if zip {
@@ -1379,14 +1432,14 @@ mod streaming_tests {
         let sender = response.channel();
         let runtime = tokio::runtime::Handle::current();
         let job = tokio::task::spawn_blocking(move || {
-            let mut writer = ArchiveWriter {
+            let mut writer = ArchiveWriter::new(
                 sender,
                 runtime,
-                started: Instant::now(),
-                stall_timeout: Duration::from_millis(20),
-                total_timeout: Duration::from_secs(1),
-                authority: SourceAuthority::Unchecked,
-            };
+                Instant::now(),
+                Duration::from_millis(20),
+                Duration::from_secs(1),
+                SourceAuthority::Unchecked,
+            );
             writer.write_all(&vec![17; 1024 * 1024]).unwrap_err().kind()
         });
         assert_eq!(
@@ -1399,18 +1452,58 @@ mod streaming_tests {
         drop(response);
 
         let mut response = Response::new();
-        let mut writer = ArchiveWriter {
-            sender: response.channel(),
-            runtime: tokio::runtime::Handle::current(),
-            started: Instant::now() - Duration::from_secs(2),
-            stall_timeout: Duration::from_secs(1),
-            total_timeout: Duration::from_secs(1),
-            authority: SourceAuthority::Unchecked,
-        };
+        let mut writer = ArchiveWriter::new(
+            response.channel(),
+            tokio::runtime::Handle::current(),
+            Instant::now() - Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            SourceAuthority::Unchecked,
+        );
         assert_eq!(
             writer.write(b"expired").unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[tokio::test]
+    async fn archive_writer_coalesces_small_writes_until_64kib_or_flush() {
+        use std::pin::Pin;
+
+        use salvo::hyper::body::Body;
+
+        let mut response = Response::new();
+        let sender = response.channel();
+        let runtime = tokio::runtime::Handle::current();
+        let producer = tokio::task::spawn_blocking(move || {
+            let mut writer = ArchiveWriter::new(
+                sender,
+                runtime,
+                Instant::now(),
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                SourceAuthority::Unchecked,
+            );
+            for _ in 0..100 {
+                writer.write_all(&[b'h'; 512]).unwrap();
+            }
+            // 50 KiB < 64 KiB: still buffered until flush or 64 KiB boundary.
+            assert_eq!(writer.buffer.len(), 50 * 1024);
+            writer.flush().unwrap();
+            assert!(writer.buffer.is_empty());
+        });
+        producer.await.unwrap();
+        let mut frames = 0;
+        let mut total = 0;
+        while let Some(frame) =
+            std::future::poll_fn(|cx| Pin::new(&mut response.body).poll_frame(cx)).await
+        {
+            let bytes = frame.unwrap().into_data().unwrap();
+            frames += 1;
+            total += bytes.len();
+        }
+        assert_eq!(frames, 1);
+        assert_eq!(total, 50 * 1024);
     }
 
     #[tokio::test]

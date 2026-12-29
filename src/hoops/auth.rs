@@ -46,7 +46,9 @@ pub async fn check_tree_auth_async(
     *snapshot.remote_addr_mut() = req.remote_addr().clone();
     let path = url_path.to_owned();
     let work_config = config.clone();
-    let Some(job) = config.spawn_blocking(move || check_tree_auth(&snapshot, &work_config, &path))
+    let Some(job) = config
+        .spawn_blocking_queued(move || check_tree_auth(&snapshot, &work_config, &path))
+        .await
     else {
         return Some(tree_worker_error(StatusCode::SERVICE_UNAVAILABLE));
     };

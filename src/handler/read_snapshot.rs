@@ -66,6 +66,9 @@ async fn run_in_pool<R: Send + 'static>(
     timeout: std::time::Duration,
     pool: SnapshotPool,
 ) -> Result<R, StatusCode> {
+    if timeout.is_zero() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let deadline = tokio::time::Instant::now() + timeout;
     tokio::time::timeout_at(deadline, async {
         let mut req = request(req);
@@ -86,9 +89,14 @@ async fn run_in_pool<R: Send + 'static>(
             };
             Ok(work(&mut req, &work_config, guard))
         };
+        let queue_timeout = timeout.min(crate::config::BLOCKING_QUEUE_TIMEOUT);
         let job = match pool {
             SnapshotPool::Read => config.spawn_read_snapshot(worker).await,
-            SnapshotPool::Metadata => config.spawn_blocking(worker),
+            SnapshotPool::Metadata => {
+                config
+                    .spawn_blocking_with_timeout(worker, queue_timeout)
+                    .await
+            }
         }
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let result = job.await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -160,7 +168,11 @@ impl OpenedFile {
             }
         }
         let metadata = source.metadata()?;
-        let mime = crate::util::guess_mime_type(path, &config.mime_type_overrides);
+        let mime = crate::util::guess_mime_type_with_metadata(
+            path,
+            &metadata,
+            &config.mime_type_overrides,
+        );
         Ok(Self {
             path: path.to_owned(),
             source,
