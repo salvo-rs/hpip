@@ -118,7 +118,22 @@ impl Drop for CopyStaging {
 /// Copy privately and expose the complete file/collection only if the target
 /// name is still absent. Failed publication never changes the source.
 pub fn copy_no_replace(from: &Path, to: &Path, recursive: bool) -> io::Result<()> {
-    copy_with(from, to, recursive, false, |source, target| {
+    copy_no_replace_with_policy(
+        from,
+        to,
+        recursive,
+        super::webdav::SymlinkCopyPolicy::AllowAll,
+    )
+}
+
+/// Like `copy_no_replace` while enforcing `policy` on symbolic links inside collections.
+pub fn copy_no_replace_with_policy(
+    from: &Path,
+    to: &Path,
+    recursive: bool,
+    policy: super::webdav::SymlinkCopyPolicy<'_>,
+) -> io::Result<()> {
+    copy_with(from, to, recursive, false, policy, |source, target| {
         fs::copy(source, target).map(|_| ())
     })
 }
@@ -127,7 +142,22 @@ pub fn copy_no_replace(from: &Path, to: &Path, recursive: bool) -> io::Result<()
 /// file replacement is atomic; directory/type replacements use a recoverable
 /// backup while the caller holds the server's mutation lock.
 pub fn copy_replace(from: &Path, to: &Path, recursive: bool) -> io::Result<()> {
-    copy_with(from, to, recursive, true, |source, target| {
+    copy_replace_with_policy(
+        from,
+        to,
+        recursive,
+        super::webdav::SymlinkCopyPolicy::AllowAll,
+    )
+}
+
+/// Like `copy_replace` while enforcing `policy` on symbolic links inside collections.
+pub fn copy_replace_with_policy(
+    from: &Path,
+    to: &Path,
+    recursive: bool,
+    policy: super::webdav::SymlinkCopyPolicy<'_>,
+) -> io::Result<()> {
+    copy_with(from, to, recursive, true, policy, |source, target| {
         fs::copy(source, target).map(|_| ())
     })
 }
@@ -137,6 +167,7 @@ fn copy_with(
     to: &Path,
     recursive: bool,
     overwrite: bool,
+    policy: super::webdav::SymlinkCopyPolicy<'_>,
     copy_file: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let metadata = fs::metadata(from)?;
@@ -168,8 +199,17 @@ fn copy_with(
     if metadata.is_file() {
         copy_file(from, &entry)?;
     } else if recursive {
-        let errors = super::webdav::copy_dir(from, &entry)?;
+        let errors = super::webdav::copy_dir_with_policy(from, &entry, to, policy)?;
         if !errors.is_empty() {
+            if errors
+                .iter()
+                .any(|(error, _)| error.kind() == io::ErrorKind::PermissionDenied)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "collection copy denied by policy",
+                ));
+            }
             return Err(io::Error::other(
                 "collection copy failed before publication",
             ));
@@ -233,10 +273,17 @@ mod tests {
         let target = fixture.path().join("target");
         fs::write(&source, b"new data").unwrap();
         fs::write(&target, b"old destination").unwrap();
-        let result = copy_with(&source, &target, true, true, |_, staged| {
-            fs::write(staged, b"partial")?;
-            Err(io::Error::other("simulated read or write failure"))
-        });
+        let result = copy_with(
+            &source,
+            &target,
+            true,
+            true,
+            super::super::webdav::SymlinkCopyPolicy::AllowAll,
+            |_, staged| {
+                fs::write(staged, b"partial")?;
+                Err(io::Error::other("simulated read or write failure"))
+            },
+        );
         assert!(result.is_err());
         assert_eq!(fs::read(&target).unwrap(), b"old destination");
         assert_eq!(fs::read(&source).unwrap(), b"new data");

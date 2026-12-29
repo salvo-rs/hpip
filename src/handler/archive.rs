@@ -363,14 +363,7 @@ pub(super) async fn serve_archive(
     }
 
     let remote = req.remote_addr().to_string();
-
-    // Build attachment filename
-    let mut attachment = url_path_raw.trim_matches('/').to_owned();
-    if attachment.is_empty() {
-        attachment = "all".to_string();
-    }
-    attachment.push('.');
-    attachment.push_str(archive_type.suffix());
+    let disposition = archive_content_disposition(&url_path_raw, archive_type);
 
     log_msg(
         config.log,
@@ -394,9 +387,7 @@ pub(super) async fn serve_archive(
         .insert(salvo::http::header::CONTENT_TYPE, media.parse().unwrap());
     res.headers_mut().insert(
         salvo::http::header::CONTENT_DISPOSITION,
-        format!("attachment; filename=\"{}\"", attachment)
-            .parse()
-            .unwrap(),
+        disposition.parse().unwrap(),
     );
     res.headers_mut()
         .insert(salvo::http::header::SERVER, USER_AGENT.parse().unwrap());
@@ -439,6 +430,65 @@ pub(super) async fn serve_archive(
 }
 
 const ARCHIVE_BUFFER_SIZE: usize = 64 * 1024;
+
+const RFC5987_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'!')
+    .remove(b'#')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'+')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'^')
+    .remove(b'_')
+    .remove(b'`')
+    .remove(b'|')
+    .remove(b'~');
+
+fn archive_content_disposition(url_path: &str, archive_type: ArchiveType) -> String {
+    let decoded = decoded_url_path(url_path).unwrap_or_default();
+    let base = decoded
+        .rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or("all");
+    let full_name = format!("{base}.{}", archive_type.suffix());
+
+    let mut fallback = String::with_capacity(full_name.len());
+    let mut needs_extended = false;
+    for ch in full_name.chars() {
+        match ch {
+            '"' => {
+                fallback.push_str("\\\"");
+                needs_extended = true;
+            }
+            '\\' => {
+                fallback.push_str("\\\\");
+                needs_extended = true;
+            }
+            '/' => {
+                fallback.push('_');
+                needs_extended = true;
+            }
+            c if c.is_ascii() && !c.is_ascii_control() => {
+                if matches!(c, ';' | '%') {
+                    needs_extended = true;
+                }
+                fallback.push(c);
+            }
+            _ => {
+                fallback.push('_');
+                needs_extended = true;
+            }
+        }
+    }
+
+    if needs_extended {
+        let encoded = percent_encoding::utf8_percent_encode(&full_name, RFC5987_ENCODE_SET);
+        format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+    } else {
+        format!("attachment; filename=\"{fallback}\"")
+    }
+}
 
 /// Bridge synchronous archive writers to a backpressured response channel.
 /// Coalesces small header and entry writes into 64 KiB chunks before crossing
@@ -561,6 +611,13 @@ impl ArchiveAuthority {
                     "archive member path changed",
                 ));
             }
+        }
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() && self.config.is_symlink_denied(true, path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "archive member symlink denied",
+            ));
         }
         open_archive_member(path)
     }
@@ -1544,5 +1601,127 @@ mod streaming_tests {
             }
             assert_eq!(contents, data);
         }
+    }
+
+    #[tokio::test]
+    async fn content_disposition_uses_sanitized_leaf_basename_and_rfc5987_encoding() {
+        assert_eq!(
+            archive_content_disposition("/", ArchiveType::Tar),
+            "attachment; filename=\"all.tar\""
+        );
+        assert_eq!(
+            archive_content_disposition("/parent/child%20dir/", ArchiveType::Zip),
+            "attachment; filename=\"child dir.zip\""
+        );
+        assert_eq!(
+            archive_content_disposition("/parent/a%22b/", ArchiveType::Tar),
+            "attachment; filename=\"a\\\"b.tar\"; filename*=UTF-8''a%22b.tar"
+        );
+        assert_eq!(
+            archive_content_disposition("/parent/%E4%B8%AD%E6%96%87/", ArchiveType::Zip),
+            "attachment; filename=\"__.zip\"; filename*=UTF-8''%E4%B8%AD%E6%96%87.zip"
+        );
+        assert_eq!(
+            archive_content_disposition("/parent/bell%07name/", ArchiveType::Tar),
+            "attachment; filename=\"bell_name.tar\"; filename*=UTF-8''bell%07name.tar"
+        );
+
+        let dir = crate::test_support::TestDir::new();
+        std::fs::create_dir_all(dir.path().join("nested/中文 folder")).unwrap();
+        std::fs::write(dir.path().join("nested/中文 folder/file.txt"), b"ok").unwrap();
+        let service = Service::new(crate::build_router(crate::test_support::config(
+            dir.path(),
+            &["-A"],
+        )));
+        let response = TestClient::get("http://localhost/nested/%E4%B8%AD%E6%96%87%20folder/")
+            .add_header("Accept", "application/x-tar", true)
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        assert_eq!(
+            response.headers()["content-disposition"],
+            "attachment; filename=\"__ folder.tar\"; filename*=UTF-8''%E4%B8%AD%E6%96%87%20folder.tar"
+        );
+    }
+
+    fn try_create_file_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            let target: std::path::PathBuf = target.components().collect();
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_leaf_symlinks_obey_no_follow_and_sandbox_policies() {
+        let fixture = crate::test_support::TestDir::new();
+        let hosted = fixture.path().join("served");
+        std::fs::create_dir_all(hosted.join("bundle")).unwrap();
+        std::fs::write(hosted.join("inside.txt"), b"inside").unwrap();
+        std::fs::write(hosted.join("bundle/regular.txt"), b"regular").unwrap();
+        std::fs::write(fixture.path().join("outside.txt"), b"outside").unwrap();
+
+        if !try_create_file_symlink(
+            Path::new("../../outside.txt"),
+            &hosted.join("bundle/escape"),
+        ) {
+            return;
+        }
+
+        // Under -s (--no-follow-symlinks) and -r (--sandbox-symlinks), escaping leaf symlinks
+        // must be denied rather than leaking their target path into TAR or ZIP archives.
+        for flags in [&["-A", "-s"][..], &["-A", "-r"][..]] {
+            let cfg = crate::test_support::config(&hosted, flags);
+            let auth = authority(&hosted.join("bundle"), "/bundle/", cfg.clone());
+            assert_eq!(
+                auth.member(&hosted.join("bundle/escape"))
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::PermissionDenied,
+                "{flags:?}"
+            );
+            let service = Service::new(crate::build_router(cfg));
+            for accept in ["application/x-tar", "application/zip"] {
+                let mut response = TestClient::get("http://localhost/bundle/")
+                    .add_header("Accept", accept, true)
+                    .send(&service)
+                    .await;
+                assert!(
+                    response.take_bytes(None).await.is_err(),
+                    "escaping symlink must abort {accept} under {flags:?}"
+                );
+            }
+        }
+
+        // An in-sandbox leaf symlink is permitted under -r but still denied under -s.
+        std::fs::remove_file(hosted.join("bundle/escape")).unwrap();
+        assert!(try_create_file_symlink(
+            Path::new("../inside.txt"),
+            &hosted.join("bundle/in_box"),
+        ));
+        let sandbox_cfg = crate::test_support::config(&hosted, &["-A", "-r"]);
+        let sandbox_auth = authority(&hosted.join("bundle"), "/bundle/", sandbox_cfg.clone());
+        assert!(matches!(
+            sandbox_auth
+                .member(&hosted.join("bundle/in_box"))
+                .unwrap()
+                .kind,
+            MemberKind::Symlink(_)
+        ));
+        let no_follow_cfg = crate::test_support::config(&hosted, &["-A", "-s"]);
+        let no_follow_auth = authority(&hosted.join("bundle"), "/bundle/", no_follow_cfg);
+        assert_eq!(
+            no_follow_auth
+                .member(&hosted.join("bundle/in_box"))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }

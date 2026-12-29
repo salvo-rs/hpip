@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 blake3 = "1"
 flate2 = "1"
+getrandom = "0.4"
 time = { version = "0.3", features = ["formatting", "parsing", "local-offset", "macros"] }
 mime-infer = { version = "6.0.1", default-features = false }
 mime = "0.3"

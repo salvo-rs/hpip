@@ -492,14 +492,24 @@ fn write_prop_value<W: Write>(
                     &config.mime_type_overrides,
                 )))?;
             }
+            "getetag" => {
+                let Ok((_, etag)) = path_metadata_and_etag(path) else {
+                    return Ok(false);
+                };
+                out.write(XmlWEvent::start_element((
+                    WEBDAV_XML_NAMESPACE_DAV.0,
+                    "getetag",
+                )))?;
+                out.write(XmlWEvent::characters(&format!("\"{etag}\"")))?;
+            }
             "getlastmodified" => {
                 out.write(XmlWEvent::start_element((
                     WEBDAV_XML_NAMESPACE_DAV.0,
                     "getlastmodified",
                 )))?;
-                out.write(XmlWEvent::characters(&format_rfc3339(file_time_modified(
-                    meta,
-                ))))?;
+                out.write(XmlWEvent::characters(&format_http_date(
+                    file_time_modified(meta),
+                )))?;
             }
             "resourcetype" => {
                 out.write(XmlWEvent::start_element((
@@ -1634,16 +1644,34 @@ fn copy_move_work_with_guard(
         return;
     }
 
+    let symlink_policy = if !config.follow_symlinks {
+        SymlinkCopyPolicy::DenyAll
+    } else if config.sandbox_symlinks {
+        SymlinkCopyPolicy::Sandbox(&config.hosted_directory.1)
+    } else {
+        SymlinkCopyPolicy::AllowAll
+    };
+
     if !overwrite {
         copy_response(
             res,
-            crate::util::namespace::copy_no_replace(&req_p, &dest_p, depth == Depth::Infinity),
+            crate::util::namespace::copy_no_replace_with_policy(
+                &req_p,
+                &dest_p,
+                depth == Depth::Infinity,
+                symlink_policy,
+            ),
             false,
         );
         return;
     }
 
-    let result = crate::util::namespace::copy_replace(&req_p, &dest_p, depth == Depth::Infinity);
+    let result = crate::util::namespace::copy_replace_with_policy(
+        &req_p,
+        &dest_p,
+        depth == Depth::Infinity,
+        symlink_policy,
+    );
     if let Err(error) = &result {
         log_msg(config.log, &format!("COPY failed: {error}"));
     }
@@ -2371,6 +2399,149 @@ mod href_tests {
                 assert!(hrefs.iter().any(|href| href.ends_with(&suffix)), "{name}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn propfind_exposes_rfc1123_getlastmodified_and_strong_getetag() {
+        let directory = TestDir::new();
+        fs::write(directory.path().join("doc.txt"), b"webdav validators").unwrap();
+        let service = Service::new(crate::build_router(config(
+            directory.path(),
+            &["-w", "-d", "-e"],
+        )));
+        let get = TestClient::get("http://localhost/doc.txt")
+            .send(&service)
+            .await;
+        assert_eq!(get.status_code, Some(StatusCode::OK));
+        let expected_etag = get.headers()["etag"].to_str().unwrap().to_owned();
+        let expected_last_modified = get.headers()["last-modified"].to_str().unwrap().to_owned();
+
+        for body in [
+            "",
+            r#"<D:propfind xmlns:D="DAV:"><D:prop><D:getetag/><D:getlastmodified/></D:prop></D:propfind>"#,
+        ] {
+            let mut response =
+                RequestBuilder::new("http://localhost/doc.txt", "PROPFIND".parse().unwrap())
+                    .add_header("Depth", "0", true)
+                    .body(body)
+                    .send(&service)
+                    .await;
+            assert_eq!(response.status_code, Some(StatusCode::MULTI_STATUS));
+            let xml = response.take_string().await.unwrap();
+            let mut current = None;
+            let mut found_etag = None;
+            let mut found_modified = None;
+            for event in XmlReader::from_str(&xml) {
+                match event.unwrap() {
+                    XmlREvent::StartElement { name, .. } => current = Some(name.local_name),
+                    XmlREvent::EndElement { .. } => current = None,
+                    XmlREvent::Characters(value) => match current.as_deref() {
+                        Some("getetag") => found_etag = Some(value),
+                        Some("getlastmodified") => found_modified = Some(value),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            assert_eq!(found_etag.as_deref(), Some(expected_etag.as_str()));
+            assert_eq!(
+                found_modified.as_deref(),
+                Some(expected_last_modified.as_str())
+            );
+            assert!(
+                crate::util::http_date::parse_http_date(&expected_last_modified).is_some(),
+                "getlastmodified must parse as an HTTP-date"
+            );
+        }
+
+        let mut propnames =
+            RequestBuilder::new("http://localhost/doc.txt", "PROPFIND".parse().unwrap())
+                .add_header("Depth", "0", true)
+                .body(r#"<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#)
+                .send(&service)
+                .await;
+        assert!(propnames.take_string().await.unwrap().contains("getetag"));
+
+        // Verify the PROPFIND getetag works directly as a strong If-Match precondition.
+        let update = TestClient::put("http://localhost/doc.txt")
+            .add_header("If-Match", &expected_etag, true)
+            .body("updated via webdav etag")
+            .send(&service)
+            .await;
+        assert_eq!(update.status_code, Some(StatusCode::NO_CONTENT));
+    }
+
+    #[tokio::test]
+    async fn copy_collection_enforces_no_follow_and_relocated_sandbox_symlink_policies() {
+        let fixture = TestDir::new();
+        let hosted = fixture.path().join("served");
+        fs::create_dir_all(hosted.join("a/b/source")).unwrap();
+        fs::write(hosted.join("root_inside.txt"), b"inside root").unwrap();
+        fs::write(hosted.join("a/b/source/regular.txt"), b"regular").unwrap();
+        fs::write(fixture.path().join("outside.txt"), b"outside").unwrap();
+
+        let make_link = |target: &Path, link: &Path| -> bool {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let target: std::path::PathBuf = target.components().collect();
+                std::os::windows::fs::symlink_file(target, link).is_ok()
+            }
+        };
+
+        // ../../root_inside.txt is inside `served` from `a/b/source/rel`,
+        // but escapes `served` if copied verbatim to `/shallow_copy/rel`!
+        if !make_link(
+            Path::new("../../../root_inside.txt"),
+            &hosted.join("a/b/source/rel"),
+        ) {
+            return;
+        }
+
+        let no_follow = Service::new(crate::build_router(config(&hosted, &["-w", "-d", "-s"])));
+        let response = RequestBuilder::new("http://localhost/a/b/source", "COPY".parse().unwrap())
+            .add_header("Destination", "/a/b/copied", true)
+            .send(&no_follow)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::FORBIDDEN));
+        assert!(!hosted.join("a/b/copied").exists());
+
+        let sandbox = Service::new(crate::build_router(config(&hosted, &["-w", "-d", "-r"])));
+        // Copying at the same depth keeps ../../../root_inside.txt inside `served`.
+        let same_depth =
+            RequestBuilder::new("http://localhost/a/b/source", "COPY".parse().unwrap())
+                .add_header("Destination", "/a/b/copied_ok", true)
+                .send(&sandbox)
+                .await;
+        assert_eq!(same_depth.status_code, Some(StatusCode::CREATED));
+        assert_eq!(
+            fs::read(hosted.join("a/b/copied_ok/rel")).unwrap(),
+            b"inside root"
+        );
+
+        // Copying to `/shallow_copy` would make ../../../root_inside.txt escape `served`!
+        let shallow = RequestBuilder::new("http://localhost/a/b/source", "COPY".parse().unwrap())
+            .add_header("Destination", "/shallow_copy", true)
+            .send(&sandbox)
+            .await;
+        assert_eq!(shallow.status_code, Some(StatusCode::FORBIDDEN));
+        assert!(!hosted.join("shallow_copy").exists());
+
+        // A source symlink already pointing outside `served` is also rejected at any depth.
+        fs::remove_file(hosted.join("a/b/source/rel")).unwrap();
+        assert!(make_link(
+            &fixture.path().join("outside.txt"),
+            &hosted.join("a/b/source/escape"),
+        ));
+        let escape = RequestBuilder::new("http://localhost/a/b/source", "COPY".parse().unwrap())
+            .add_header("Destination", "/a/b/escaped_copy", true)
+            .send(&sandbox)
+            .await;
+        assert_eq!(escape.status_code, Some(StatusCode::FORBIDDEN));
+        assert!(!hosted.join("a/b/escaped_copy").exists());
     }
 }
 
