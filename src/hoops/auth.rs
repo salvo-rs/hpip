@@ -50,6 +50,7 @@ pub async fn check_tree_auth_async(
         .spawn_blocking_queued(move || check_tree_auth(&snapshot, &work_config, &path))
         .await
     else {
+        config.metrics.record_service_unavailable();
         return Some(tree_worker_error(StatusCode::SERVICE_UNAVAILABLE));
     };
     match job.await {
@@ -242,32 +243,34 @@ pub fn check_decoded_auth(req: &Request, config: &AppConfig, path: &str) -> Opti
     Some(unauthorized_response("Credentials required.\n"))
 }
 
-fn supplied_credentials(req: &Request) -> Option<Credentials> {
-    if let Some(auth_header) = req.headers().get(salvo::http::header::AUTHORIZATION)
-        && let Ok(auth_str) = auth_header.to_str()
-        && let Some((scheme, credentials)) = auth_str.split_once(' ')
-        && scheme.eq_ignore_ascii_case("Basic")
-        && let Ok(decoded) = base64_decode(credentials.trim_start_matches(' '))
-        && let Ok(cred_str) = String::from_utf8(decoded)
-    {
-        let (username, password) = if let Some(pos) = cred_str.find(':') {
-            let u = &cred_str[..pos];
-            let p = &cred_str[pos + 1..];
-            (
-                u.to_string(),
-                if p.is_empty() {
-                    None
-                } else {
-                    Some(p.to_string())
-                },
-            )
-        } else {
-            (cred_str.clone(), None)
-        };
-
-        return Some((username, password));
+pub(crate) fn parse_basic_auth_header(auth_str: &str) -> Option<Credentials> {
+    let (scheme, credentials) = auth_str.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return None;
     }
-    None
+    let decoded = base64_decode(credentials.trim_start_matches(' ')).ok()?;
+    let cred_str = String::from_utf8(decoded).ok()?;
+    let (username, password) = if let Some(pos) = cred_str.find(':') {
+        let u = &cred_str[..pos];
+        let p = &cred_str[pos + 1..];
+        (
+            u.to_string(),
+            if p.is_empty() {
+                None
+            } else {
+                Some(p.to_string())
+            },
+        )
+    } else {
+        (cred_str, None)
+    };
+    Some((username, password))
+}
+
+fn supplied_credentials(req: &Request) -> Option<Credentials> {
+    let auth_header = req.headers().get(salvo::http::header::AUTHORIZATION)?;
+    let auth_str = auth_header.to_str().ok()?;
+    parse_basic_auth_header(auth_str)
 }
 
 fn unauthorized_response(message: &'static str) -> Response {

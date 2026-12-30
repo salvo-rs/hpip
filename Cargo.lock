@@ -997,6 +997,7 @@ dependencies = [
  "mime",
  "mime-infer",
  "percent-encoding",
+ "rcgen",
  "salvo",
  "serde",
  "serde_json",

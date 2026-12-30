@@ -59,6 +59,10 @@ jobs:
       - name: Run tests
         timeout-minutes: 20
         run: cargo +1.99.0 test --locked --all-targets
+      - name: Check fuzz harness
+        run: |
+          cargo +1.99.0 clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+          cargo +1.99.0 test --manifest-path fuzz/Cargo.toml
       - name: Validate Windows installer
         shell: pwsh
         run: ./.github/scripts/test-install.ps1

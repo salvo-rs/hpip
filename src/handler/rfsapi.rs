@@ -96,7 +96,7 @@ fn handle_rfsapi_snapshot(
     res: &mut Response,
     config: &AppConfig,
     remote: &str,
-    guard: tokio::sync::MutexGuard<'static, ()>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
 ) {
     if let Some(response) = crate::hoops::auth::check_auth_path(req, config, req.uri().path()) {
         *res = response;
@@ -306,7 +306,7 @@ mod snapshot_tests {
         let mut request = TestClient::get("http://localhost/alias/").build();
         assert!(crate::hoops::auth::check_auth(&request, &config).is_none());
         {
-            let _guard = crate::util::write_conditions::MUTATION_LOCK.lock().await;
+            let _guard = config.mutation_lock.lock().await;
             std::fs::remove_file(&alias).unwrap();
             std::os::unix::fs::symlink("private", &alias).unwrap();
         }

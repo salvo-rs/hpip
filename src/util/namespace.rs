@@ -68,13 +68,55 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-struct CopyStaging {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopySourceKind {
+    File,
+    Directory,
+}
+
+pub(crate) struct CopyStaging {
     path: PathBuf,
     retain_for_recovery: bool,
 }
 
 impl CopyStaging {
-    fn create(destination: &Path) -> io::Result<Self> {
+    pub(crate) fn validate_source(
+        from: &Path,
+        to: &Path,
+        recursive: bool,
+    ) -> io::Result<CopySourceKind> {
+        let metadata = fs::metadata(from)?;
+        let kind = if metadata.is_file() {
+            CopySourceKind::File
+        } else if metadata.is_dir() {
+            CopySourceKind::Directory
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "only files and directories can be copied",
+            ));
+        };
+        if kind == CopySourceKind::Directory && recursive {
+            let source = from.canonicalize()?;
+            let target = to
+                .parent()
+                .ok_or_else(|| io::Error::other("destination has no parent"))?
+                .canonicalize()?
+                .join(
+                    to.file_name()
+                        .ok_or_else(|| io::Error::other("destination has no name"))?,
+                );
+            if target.starts_with(&source) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot copy a collection into itself",
+                ));
+            }
+        }
+        Ok(kind)
+    }
+
+    pub(crate) fn create(destination: &Path) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let parent = destination
             .parent()
@@ -103,6 +145,64 @@ impl CopyStaging {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn populate(
+        &self,
+        from: &Path,
+        to: &Path,
+        kind: CopySourceKind,
+        recursive: bool,
+        policy: super::webdav::SymlinkCopyPolicy<'_>,
+        copy_file: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let entry = self.path.join("entry");
+        if kind == CopySourceKind::File {
+            copy_file(from, &entry)?;
+        } else if recursive {
+            let errors = super::webdav::copy_dir_with_policy(from, &entry, to, policy)?;
+            if !errors.is_empty() {
+                if errors
+                    .iter()
+                    .any(|(error, _)| error.kind() == io::ErrorKind::PermissionDenied)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "collection copy denied by policy",
+                    ));
+                }
+                return Err(io::Error::other(
+                    "collection copy failed before publication",
+                ));
+            }
+        } else {
+            fs::create_dir(&entry)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish(
+        &mut self,
+        to: &Path,
+        kind: CopySourceKind,
+        overwrite: bool,
+    ) -> io::Result<()> {
+        let entry = self.path.join("entry");
+        if !overwrite {
+            return rename_no_replace(&entry, to);
+        }
+        match fs::symlink_metadata(to) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => rename_no_replace(&entry, to),
+            Err(error) => Err(error),
+            Ok(existing) if kind == CopySourceKind::File && existing.is_file() => {
+                fs::rename(&entry, to)
+            }
+            Ok(_) => publish_with_backup(self, &entry, to, rename_no_replace),
         }
     }
 }
@@ -170,62 +270,10 @@ fn copy_with(
     policy: super::webdav::SymlinkCopyPolicy<'_>,
     copy_file: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let metadata = fs::metadata(from)?;
-    if !metadata.is_file() && !metadata.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "only files and directories can be copied",
-        ));
-    }
-    if metadata.is_dir() && recursive {
-        let source = from.canonicalize()?;
-        let target = to
-            .parent()
-            .ok_or_else(|| io::Error::other("destination has no parent"))?
-            .canonicalize()?
-            .join(
-                to.file_name()
-                    .ok_or_else(|| io::Error::other("destination has no name"))?,
-            );
-        if target.starts_with(&source) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot copy a collection into itself",
-            ));
-        }
-    }
+    let kind = CopyStaging::validate_source(from, to, recursive)?;
     let mut staging = CopyStaging::create(to)?;
-    let entry = staging.path.join("entry");
-    if metadata.is_file() {
-        copy_file(from, &entry)?;
-    } else if recursive {
-        let errors = super::webdav::copy_dir_with_policy(from, &entry, to, policy)?;
-        if !errors.is_empty() {
-            if errors
-                .iter()
-                .any(|(error, _)| error.kind() == io::ErrorKind::PermissionDenied)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "collection copy denied by policy",
-                ));
-            }
-            return Err(io::Error::other(
-                "collection copy failed before publication",
-            ));
-        }
-    } else {
-        fs::create_dir(&entry)?;
-    }
-    if !overwrite {
-        return rename_no_replace(&entry, to);
-    }
-    match fs::symlink_metadata(to) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => rename_no_replace(&entry, to),
-        Err(error) => Err(error),
-        Ok(existing) if metadata.is_file() && existing.is_file() => fs::rename(&entry, to),
-        Ok(_) => publish_with_backup(&mut staging, &entry, to, rename_no_replace),
-    }
+    staging.populate(from, to, kind, recursive, policy, copy_file)?;
+    staging.publish(to, kind, overwrite)
 }
 
 fn publish_with_backup(

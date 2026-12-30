@@ -16,6 +16,96 @@ pub const BLOCKING_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 
 pub type CacheT<Cnt> = HashMap<(blake3::Hash, EncodingType), (Cnt, AtomicU64)>;
 
+/// Point-in-time snapshot of [`ServerMetrics`] counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerMetricsSnapshot {
+    pub service_unavailable_total: u64,
+    pub encoded_cache_fs_hits: u64,
+    pub encoded_cache_fs_negative_hits: u64,
+    pub encoded_cache_fs_misses: u64,
+    pub encoded_cache_gen_hits: u64,
+    pub encoded_cache_gen_misses: u64,
+}
+
+/// Zero-contention atomic counters tracking overload rejections and encoded-cache efficacy.
+#[derive(Debug, Default)]
+pub struct ServerMetrics {
+    pub service_unavailable_total: AtomicU64,
+    pub encoded_cache_fs_hits: AtomicU64,
+    pub encoded_cache_fs_negative_hits: AtomicU64,
+    pub encoded_cache_fs_misses: AtomicU64,
+    pub encoded_cache_gen_hits: AtomicU64,
+    pub encoded_cache_gen_misses: AtomicU64,
+}
+
+impl ServerMetrics {
+    pub fn snapshot(&self) -> ServerMetricsSnapshot {
+        ServerMetricsSnapshot {
+            service_unavailable_total: self.service_unavailable_total(),
+            encoded_cache_fs_hits: self.encoded_cache_fs_hits(),
+            encoded_cache_fs_negative_hits: self.encoded_cache_fs_negative_hits(),
+            encoded_cache_fs_misses: self.encoded_cache_fs_misses(),
+            encoded_cache_gen_hits: self.encoded_cache_gen_hits(),
+            encoded_cache_gen_misses: self.encoded_cache_gen_misses(),
+        }
+    }
+
+    pub fn service_unavailable_total(&self) -> u64 {
+        self.service_unavailable_total.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn encoded_cache_fs_hits(&self) -> u64 {
+        self.encoded_cache_fs_hits.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn encoded_cache_fs_negative_hits(&self) -> u64 {
+        self.encoded_cache_fs_negative_hits
+            .load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn encoded_cache_fs_misses(&self) -> u64 {
+        self.encoded_cache_fs_misses.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn encoded_cache_gen_hits(&self) -> u64 {
+        self.encoded_cache_gen_hits.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn encoded_cache_gen_misses(&self) -> u64 {
+        self.encoded_cache_gen_misses.load(AtomicOrdering::Relaxed)
+    }
+
+    pub(crate) fn record_service_unavailable(&self) {
+        self.service_unavailable_total
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn record_encoded_cache_fs_hit(&self) {
+        self.encoded_cache_fs_hits
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn record_encoded_cache_fs_negative_hit(&self) {
+        self.encoded_cache_fs_negative_hits
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn record_encoded_cache_fs_miss(&self) {
+        self.encoded_cache_fs_misses
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn record_encoded_cache_gen_hit(&self) {
+        self.encoded_cache_gen_hits
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn record_encoded_cache_gen_miss(&self) {
+        self.encoded_cache_gen_misses
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum EncodingType {
     Gzip,
@@ -53,6 +143,8 @@ pub struct AppConfig {
     pub encode_jobs: std::sync::Arc<tokio::sync::Semaphore>,
     pub archive_jobs: std::sync::Arc<tokio::sync::Semaphore>,
     pub read_snapshot_jobs: std::sync::Arc<tokio::sync::Semaphore>,
+    pub mutation_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub metrics: std::sync::Arc<ServerMetrics>,
     pub requests: std::sync::Arc<crate::request_lifecycle::RequestTracker>,
     accepting_blocking_jobs: AtomicBool,
     stopped_read_snapshots: tokio::sync::Notify,
@@ -72,6 +164,11 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    /// Returns the atomic observability metrics associated with this server instance.
+    pub fn metrics(&self) -> &ServerMetrics {
+        &self.metrics
+    }
+
     /// Returns true if the user configured a custom response header with the given name.
     pub fn has_additional_header(&self, name: &str) -> bool {
         self.additional_headers
@@ -150,6 +247,8 @@ impl AppConfig {
             encode_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             archive_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             read_snapshot_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            mutation_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            metrics: Default::default(),
             requests: Default::default(),
             accepting_blocking_jobs: AtomicBool::new(true),
             stopped_read_snapshots: tokio::sync::Notify::new(),

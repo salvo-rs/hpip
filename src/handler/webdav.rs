@@ -13,7 +13,7 @@ use xml::{EmitterConfig as XmlEmitterConfig, ParserConfig as XmlParserConfig};
 use crate::config::{AppConfig, log_msg};
 use crate::util::webdav::*;
 #[cfg(test)]
-use crate::util::write_conditions::MUTATION_LOCK;
+use crate::util::write_conditions::lock_mutation_blocking;
 use crate::util::write_conditions::{MutationGuard, WriteConditions, mutation_transaction};
 use crate::util::*;
 
@@ -262,7 +262,7 @@ fn propfind_snapshot(
         props,
         ua,
         depth,
-        MUTATION_LOCK.blocking_lock(),
+        lock_mutation_blocking(config),
     )
 }
 
@@ -273,7 +273,7 @@ fn propfind_snapshot_with_guard(
     props: &PropfindVariant,
     ua: Option<&str>,
     depth: Depth,
-    _guard: tokio::sync::MutexGuard<'static, ()>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<Result<Vec<u8>, xml::writer::Error>, Box<Response>> {
     let authority = if depth == Depth::Zero {
         crate::hoops::auth::check_auth_path(req, config, url)
@@ -894,6 +894,7 @@ fn commit_proppatch_with_guard(
             Ok(true) => continue,
             Ok(false) => break (path, symlink),
             Err(_) => {
+                config.metrics.record_service_unavailable();
                 response.status_code(StatusCode::SERVICE_UNAVAILABLE);
                 return Ok(Some(response));
             }
@@ -1025,6 +1026,7 @@ pub async fn handle_proppatch(req: &mut Request, depot: &mut Depot, res: &mut Re
     })
     .await
     else {
+        config.metrics.record_service_unavailable();
         res.status_code(StatusCode::SERVICE_UNAVAILABLE);
         return;
     };
@@ -1245,6 +1247,7 @@ fn commit_mkcol_with_guard(
             Ok(true) => continue,
             Ok(false) => break (path, symlink),
             Err(_) => {
+                config.metrics.record_service_unavailable();
                 response.status_code(StatusCode::SERVICE_UNAVAILABLE);
                 return Ok(response);
             }
@@ -1341,6 +1344,7 @@ pub async fn handle_mkcol(req: &mut Request, depot: &mut Depot, res: &mut Respon
     })
     .await
     else {
+        config.metrics.record_service_unavailable();
         res.status_code(StatusCode::SERVICE_UNAVAILABLE);
         return;
     };
@@ -1394,6 +1398,7 @@ async fn handle_copy_move(req: &mut Request, depot: &mut Depot, res: &mut Respon
     })
     .await
     else {
+        config.metrics.record_service_unavailable();
         res.status_code(StatusCode::SERVICE_UNAVAILABLE);
         return;
     };
@@ -1415,98 +1420,145 @@ fn copy_move_work_with_guard(
     config: &Arc<AppConfig>,
     res: &mut Response,
     is_move: bool,
-    mut guard: MutationGuard<'_>,
+    guard: MutationGuard<'_>,
 ) {
-    // Authorization, type/depth checks, and path resolution describe the same
-    // namespace that will be changed, including every collection member.
-    let (url_path_raw, req_p, symlink, dest_path_str, dest_p, dest_symlink) = loop {
-        if let Some(resp) = crate::hoops::auth::check_auth(req, config) {
-            *res = resp;
-            return;
-        }
+    copy_move_work_with_copier(req, config, res, is_move, guard, |source, target| {
+        fs::copy(source, target).map(|_| ())
+    });
+}
 
-        let url_path_raw = req.uri().path().to_string();
-        let segments: Vec<&str> = url_path_raw.split('/').filter(|s| !s.is_empty()).collect();
-        let (req_p, symlink, url_err) = resolve_path(
-            &config.hosted_directory.1,
-            &segments,
-            config.follow_symlinks,
+struct CopyMoveEndpoints {
+    url_path_raw: String,
+    req_p: std::path::PathBuf,
+    lexical_req_p: std::path::PathBuf,
+    symlink: bool,
+    dest_path_str: String,
+    dest_p: std::path::PathBuf,
+    lexical_dest_p: std::path::PathBuf,
+    dest_symlink: bool,
+}
+
+/// Ensure `staging` (`.hpip-upload-copy-*`) is removed before `_in_flight` drops
+/// and wakes overlapping mutations (such as `DELETE` on `dest_p.parent()`).
+struct ActiveCopy<'a> {
+    staging: crate::util::namespace::CopyStaging,
+    _in_flight: crate::util::write_conditions::InFlightDeleteGuard<'a>,
+}
+
+fn resolve_copy_move_endpoints(
+    req: &Request,
+    config: &Arc<AppConfig>,
+    res: &mut Response,
+) -> Option<CopyMoveEndpoints> {
+    if let Some(resp) = crate::hoops::auth::check_auth(req, config) {
+        *res = resp;
+        return None;
+    }
+
+    let url_path_raw = req.uri().path().to_string();
+    let segments: Vec<&str> = url_path_raw.split('/').filter(|s| !s.is_empty()).collect();
+    let (req_p, symlink, url_err) = resolve_path(
+        &config.hosted_directory.1,
+        &segments,
+        config.follow_symlinks,
+    );
+    let (lexical_req_p, ..) = resolve_path(&config.hosted_directory.1, &segments, false);
+
+    if url_err {
+        set_error(
+            res,
+            StatusCode::BAD_REQUEST,
+            "400 Bad Request",
+            "Percent-encoding decoded to invalid UTF-8.",
         );
+        return None;
+    }
 
-        if url_err {
-            set_error(
-                res,
-                StatusCode::BAD_REQUEST,
-                "400 Bad Request",
-                "Percent-encoding decoded to invalid UTF-8.",
-            );
+    let Some(dest_url) = req
+        .headers()
+        .get("Destination")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    else {
+        set_error(
+            res,
+            StatusCode::BAD_REQUEST,
+            "400 Bad Request",
+            "Destination URL invalid or nonexistent.",
+        );
+        return None;
+    };
+
+    let Some(dest_path_str) = local_destination_path(req, &dest_url) else {
+        set_error(
+            res,
+            StatusCode::BAD_REQUEST,
+            "400 Bad Request",
+            "Destination must be a local resource URL without a query.",
+        );
+        return None;
+    };
+    if let Some(response) = crate::hoops::auth::check_auth_path(req, config, &dest_path_str) {
+        *res = response;
+        return None;
+    }
+    let dest_segments: Vec<&str> = dest_path_str
+        .split('/')
+        .filter(|s: &&str| !s.is_empty())
+        .collect();
+    let (dest_p, dest_symlink, dest_url_err) = resolve_path(
+        &config.hosted_directory.1,
+        &dest_segments,
+        config.follow_symlinks,
+    );
+    let (lexical_dest_p, ..) = resolve_path(&config.hosted_directory.1, &dest_segments, false);
+
+    if dest_url_err {
+        set_error(
+            res,
+            StatusCode::BAD_REQUEST,
+            "400 Bad Request",
+            "Percent-encoding decoded destination to invalid UTF-8.",
+        );
+        return None;
+    }
+
+    Some(CopyMoveEndpoints {
+        url_path_raw,
+        req_p,
+        lexical_req_p,
+        symlink,
+        dest_path_str,
+        dest_p,
+        lexical_dest_p,
+        dest_symlink,
+    })
+}
+
+fn copy_move_work_with_copier(
+    req: &mut Request,
+    config: &Arc<AppConfig>,
+    res: &mut Response,
+    is_move: bool,
+    mut guard: MutationGuard<'_>,
+    copy_file: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) {
+    // Phase 1: Authorize, resolve, and check conditions under `mutation_lock`.
+    let ep = loop {
+        let Some(ep) = resolve_copy_move_endpoints(req, config, res) else {
             return;
-        }
-
-        // Parse Destination header
-        let dest_url = match req
-            .headers()
-            .get("Destination")
-            .and_then(|v| v.to_str().ok())
-        {
-            Some(d) => d.to_string(),
-            None => {
-                set_error(
-                    res,
-                    StatusCode::BAD_REQUEST,
-                    "400 Bad Request",
-                    "Destination URL invalid or nonexistent.",
-                );
-                return;
-            }
         };
 
-        let Some(dest_path_str) = local_destination_path(req, &dest_url) else {
-            set_error(
-                res,
-                StatusCode::BAD_REQUEST,
-                "400 Bad Request",
-                "Destination must be a local resource URL without a query.",
-            );
-            return;
-        };
-        if let Some(response) = crate::hoops::auth::check_auth_path(req, config, &dest_path_str) {
-            *res = response;
-            return;
-        }
-        let dest_segments: Vec<&str> = dest_path_str
-            .split('/')
-            .filter(|s: &&str| !s.is_empty())
-            .collect();
-        let (dest_p, dest_symlink, dest_url_err) = resolve_path(
-            &config.hosted_directory.1,
-            &dest_segments,
-            config.follow_symlinks,
-        );
-
-        if dest_url_err {
-            set_error(
-                res,
-                StatusCode::BAD_REQUEST,
-                "400 Bad Request",
-                "Percent-encoding decoded destination to invalid UTF-8.",
-            );
-            return;
-        }
-
-        match guard.wait_if_deleting(&[&req_p, &dest_p]) {
+        match guard.wait_if_deleting(&[
+            &ep.req_p,
+            &ep.lexical_req_p,
+            &ep.dest_p,
+            &ep.lexical_dest_p,
+        ]) {
             Ok(true) => continue,
-            Ok(false) => {
-                break (
-                    url_path_raw,
-                    req_p,
-                    symlink,
-                    dest_path_str,
-                    dest_p,
-                    dest_symlink,
-                );
-            }
+            Ok(false) => break ep,
             Err(_) => {
+                config.metrics.record_service_unavailable();
                 res.status_code(StatusCode::SERVICE_UNAVAILABLE);
                 return;
             }
@@ -1528,7 +1580,7 @@ fn copy_move_work_with_guard(
             return;
         }
     };
-    if req_p.is_dir()
+    if ep.req_p.is_dir()
         && ((is_move && depth != Depth::Infinity) || (!is_move && depth == Depth::One))
     {
         set_error(
@@ -1548,8 +1600,8 @@ fn copy_move_work_with_guard(
             remote,
             if overwrite { "overwrite-" } else { "" },
             if is_move { "MOVE" } else { "COPY" },
-            req_p.display(),
-            dest_p.display(),
+            ep.req_p.display(),
+            ep.dest_p.display(),
             depth
         ),
     );
@@ -1564,14 +1616,12 @@ fn copy_move_work_with_guard(
         return;
     }
 
-    if req_p == dest_p {
+    if ep.req_p == ep.dest_p {
         res.status_code(StatusCode::FORBIDDEN);
         return;
     }
 
-    if (!req_p.exists() && !config.in_flight_deletes.overlaps_path(&req_p))
-        || config.is_symlink_denied(symlink, &req_p)
-    {
+    if !ep.req_p.exists() || config.is_symlink_denied(ep.symlink, &ep.req_p) {
         set_error(
             res,
             StatusCode::NOT_FOUND,
@@ -1581,16 +1631,16 @@ fn copy_move_work_with_guard(
         return;
     }
 
-    if !dest_p.parent().map(|pp| pp.exists()).unwrap_or(true)
-        || config.is_symlink_denied(dest_symlink, &dest_p)
+    if !ep.dest_p.parent().map(|pp| pp.exists()).unwrap_or(true)
+        || config.is_symlink_denied(ep.dest_symlink, &ep.dest_p)
     {
         res.status_code(StatusCode::CONFLICT);
         return;
     }
 
     let mut overwritten = false;
-    if req_p.is_dir() && (depth != Depth::Zero || is_move) {
-        for path in [&url_path_raw, &dest_path_str] {
+    if ep.req_p.is_dir() && (depth != Depth::Zero || is_move) {
+        for path in [&ep.url_path_raw, &ep.dest_path_str] {
             if let Some(response) = crate::hoops::auth::check_tree_auth(req, config, path) {
                 *res = response;
                 return;
@@ -1604,7 +1654,7 @@ fn copy_move_work_with_guard(
             return;
         }
     };
-    match conditions.allows_path(&req_p) {
+    match conditions.allows_path(&ep.req_p) {
         Ok(true) => {}
         Ok(false) => {
             res.status_code(StatusCode::PRECONDITION_FAILED);
@@ -1615,7 +1665,7 @@ fn copy_move_work_with_guard(
             return;
         }
     }
-    if dest_p.exists() {
+    if ep.dest_p.exists() {
         if !overwrite {
             res.status_code(StatusCode::PRECONDITION_FAILED);
             return;
@@ -1623,8 +1673,8 @@ fn copy_move_work_with_guard(
         // Preserve the existing collection until the complete copy is ready.
         // Retain the current policy of refusing nonempty destination collections.
         if !is_move
-            && dest_p.is_dir()
-            && !fs::read_dir(&dest_p).is_ok_and(|mut entries| entries.next().is_none())
+            && ep.dest_p.is_dir()
+            && !fs::read_dir(&ep.dest_p).is_ok_and(|mut entries| entries.next().is_none())
         {
             res.status_code(StatusCode::LOCKED);
             return;
@@ -1636,46 +1686,184 @@ fn copy_move_work_with_guard(
         // A failed rename leaves the complete source in place. In particular,
         // never emulate cross-device MOVE by deleting a partially copied tree.
         let result = if overwrite {
-            fs::rename(&req_p, &dest_p)
+            fs::rename(&ep.req_p, &ep.dest_p)
         } else {
-            crate::util::namespace::rename_no_replace(&req_p, &dest_p)
+            crate::util::namespace::rename_no_replace(&ep.req_p, &ep.dest_p)
         };
         copy_response(res, result, overwritten);
         return;
     }
 
-    let symlink_policy = if !config.follow_symlinks {
-        SymlinkCopyPolicy::DenyAll
-    } else if config.sandbox_symlinks {
-        SymlinkCopyPolicy::Sandbox(&config.hosted_directory.1)
-    } else {
-        SymlinkCopyPolicy::AllowAll
+    let recursive = depth == Depth::Infinity;
+    let source_kind = match crate::util::namespace::CopyStaging::validate_source(
+        &ep.req_p, &ep.dest_p, recursive,
+    ) {
+        Ok(kind) => kind,
+        Err(error) => {
+            if overwrite {
+                log_msg(config.log, &format!("COPY failed: {error}"));
+            }
+            copy_response(res, Err(error), overwritten);
+            return;
+        }
+    };
+    let staging = match crate::util::namespace::CopyStaging::create(&ep.dest_p) {
+        Ok(staging) => staging,
+        Err(error) => {
+            if overwrite {
+                log_msg(config.log, &format!("COPY failed: {error}"));
+            }
+            copy_response(res, Err(error), overwritten);
+            return;
+        }
     };
 
-    if !overwrite {
-        copy_response(
-            res,
-            crate::util::namespace::copy_no_replace_with_policy(
-                &req_p,
-                &dest_p,
-                depth == Depth::Infinity,
+    let mut guard_keys = Vec::new();
+    for path in [&ep.req_p, &ep.lexical_req_p, &ep.dest_p, &ep.lexical_dest_p] {
+        for key in crate::util::write_conditions::expand_path_keys(path) {
+            if !guard_keys.contains(&key) {
+                guard_keys.push(key);
+            }
+        }
+    }
+    let case_insensitive =
+        crate::util::write_conditions::paths_are_case_insensitive(
+            &config.hosted_directory.1,
+            &guard_keys,
+        ) || crate::util::write_conditions::entry_is_case_insensitive(staging.path());
+    let mut active = ActiveCopy {
+        staging,
+        _in_flight: config
+            .in_flight_deletes
+            .register_with_case(guard_keys, case_insensitive),
+    };
+
+    // Phase 2: Copy all file or collection contents outside `mutation_lock` while
+    // `active._in_flight` protects source and destination paths against conflicting writes.
+    let populate_result = {
+        let staging_ref = &active.staging;
+        let src_ref = &ep.req_p;
+        let dst_ref = &ep.dest_p;
+        guard.unlocked(|| {
+            let symlink_policy = if !config.follow_symlinks {
+                SymlinkCopyPolicy::DenyAll
+            } else if config.sandbox_symlinks {
+                SymlinkCopyPolicy::Sandbox(&config.hosted_directory.1)
+            } else {
+                SymlinkCopyPolicy::AllowAll
+            };
+            staging_ref.populate(
+                src_ref,
+                dst_ref,
+                source_kind,
+                recursive,
                 symlink_policy,
-            ),
-            false,
-        );
+                copy_file,
+            )
+        })
+    };
+    let populate_io = match populate_result {
+        Ok(io_res) => io_res,
+        Err(_) => {
+            config.metrics.record_service_unavailable();
+            res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+            return;
+        }
+    };
+    if let Err(error) = populate_io {
+        if overwrite {
+            log_msg(config.log, &format!("COPY failed: {error}"));
+        }
+        copy_response(res, Err(error), overwritten);
         return;
     }
 
-    let result = crate::util::namespace::copy_replace_with_policy(
-        &req_p,
-        &dest_p,
-        depth == Depth::Infinity,
-        symlink_policy,
-    );
-    if let Err(error) = &result {
+    // Phase 3: Re-validate authorization, paths, and conditions under `mutation_lock`,
+    // then atomically publish the completed staging tree.
+    let Some(commit_ep) = resolve_copy_move_endpoints(req, config, res) else {
+        return;
+    };
+    if config.writes_temp_dir.is_none() || commit_ep.req_p == commit_ep.dest_p {
+        res.status_code(StatusCode::FORBIDDEN);
+        return;
+    }
+    if !commit_ep.req_p.exists() || config.is_symlink_denied(commit_ep.symlink, &commit_ep.req_p) {
+        set_error(
+            res,
+            StatusCode::NOT_FOUND,
+            "404 Not Found",
+            "The requested entity doesn't exist.",
+        );
+        return;
+    }
+    if !commit_ep
+        .dest_p
+        .parent()
+        .map(|pp| pp.exists())
+        .unwrap_or(true)
+        || config.is_symlink_denied(commit_ep.dest_symlink, &commit_ep.dest_p)
+    {
+        res.status_code(StatusCode::CONFLICT);
+        return;
+    }
+    if commit_ep.req_p.is_dir() && depth != Depth::Zero {
+        for path in [&commit_ep.url_path_raw, &commit_ep.dest_path_str] {
+            if let Some(response) = crate::hoops::auth::check_tree_auth(req, config, path) {
+                *res = response;
+                return;
+            }
+        }
+    }
+    match conditions.allows_path(&commit_ep.req_p) {
+        Ok(true) => {}
+        Ok(false) => {
+            res.status_code(StatusCode::PRECONDITION_FAILED);
+            return;
+        }
+        Err(_) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            return;
+        }
+    }
+    match crate::util::namespace::CopyStaging::validate_source(
+        &commit_ep.req_p,
+        &commit_ep.dest_p,
+        recursive,
+    ) {
+        Ok(current_kind) if current_kind == source_kind => {}
+        Ok(_) => {
+            res.status_code(StatusCode::CONFLICT);
+            return;
+        }
+        Err(error) => {
+            if overwrite {
+                log_msg(config.log, &format!("COPY failed: {error}"));
+            }
+            copy_response(res, Err(error), overwritten);
+            return;
+        }
+    }
+    let mut commit_overwritten = false;
+    if commit_ep.dest_p.exists() {
+        if !overwrite {
+            res.status_code(StatusCode::PRECONDITION_FAILED);
+            return;
+        }
+        if commit_ep.dest_p.is_dir()
+            && !fs::read_dir(&commit_ep.dest_p).is_ok_and(|mut entries| entries.next().is_none())
+        {
+            res.status_code(StatusCode::LOCKED);
+            return;
+        }
+        commit_overwritten = true;
+    }
+    let result = active
+        .staging
+        .publish(&commit_ep.dest_p, source_kind, overwrite);
+    if overwrite && let Err(error) = &result {
         log_msg(config.log, &format!("COPY failed: {error}"));
     }
-    copy_response(res, result, overwritten);
+    copy_response(res, result, commit_overwritten);
 }
 
 fn control_header<T>(
@@ -1765,6 +1953,23 @@ fn set_error(res: &mut Response, status: StatusCode, title: &str, msg: &str) {
     res.render(Text::Html(body));
 }
 
+pub(crate) fn fuzz_propfind_xml(body: &[u8]) {
+    if let Ok(variant) = parse_propfind(body) {
+        let _ = variant.to_string();
+    }
+}
+
+pub(crate) fn fuzz_proppatch_xml(body: &[u8]) {
+    if let Ok(props) = parse_proppatch(body) {
+        let (_actionables, statuses) = prepare_proppatch(&props);
+        let _ = write_proppatch_output(&props, &statuses, "/fuzz");
+    }
+}
+
+pub(crate) fn fuzz_local_destination_path(req: &Request, destination: &str) -> Option<String> {
+    local_destination_path(req, destination)
+}
+
 #[cfg(test)]
 mod propfind_snapshot_tests {
     use salvo::http::Method;
@@ -1788,7 +1993,7 @@ mod propfind_snapshot_tests {
         .build();
         assert!(crate::hoops::auth::check_auth(&request, &config).is_none());
         {
-            let _guard = MUTATION_LOCK.blocking_lock();
+            let _guard = config.mutation_lock.blocking_lock();
             fs::rename(&current, fixture.path().join("retired")).unwrap();
             fs::create_dir(&current).unwrap();
             fs::write(current.join("member"), b"current member").unwrap();
@@ -1822,7 +2027,7 @@ mod propfind_snapshot_tests {
         .unwrap()
         .unwrap();
         assert!(String::from_utf8(bytes).unwrap().contains("member"));
-        let _guard = MUTATION_LOCK.blocking_lock();
+        let _guard = config.mutation_lock.blocking_lock();
     }
 
     #[test]
@@ -1874,7 +2079,7 @@ mod copy_move_commit_tests {
             fs::create_dir(&prepared).unwrap();
             fs::write(prepared.join("private"), b"protected member").unwrap();
             {
-                let _guard = MUTATION_LOCK.blocking_lock();
+                let _guard = config.mutation_lock.blocking_lock();
                 crate::util::namespace::rename_no_replace(&source, &fixture.path().join("retired"))
                     .unwrap();
                 crate::util::namespace::rename_no_replace(&prepared, &source).unwrap();
@@ -1923,7 +2128,7 @@ mod copy_move_commit_tests {
                     .is_none()
             );
             {
-                let _guard = MUTATION_LOCK.blocking_lock();
+                let _guard = config.mutation_lock.blocking_lock();
                 crate::util::namespace::rename_no_replace(
                     &fixture.path().join("active"),
                     &fixture.path().join("retired"),
@@ -1979,7 +2184,7 @@ mod remaining_mutation_condition_tests {
             let modified = fs::metadata(&source).unwrap().modified().unwrap();
             let config = config(fixture.path(), &["-w", "-d"]);
             let service = Arc::new(Service::new(crate::build_router(config.clone())));
-            let guard = MUTATION_LOCK.lock().await;
+            let guard = config.mutation_lock.lock().await;
             let mut requests = Vec::new();
             for index in 0..4 {
                 let service = service.clone();
@@ -2070,7 +2275,7 @@ mod remaining_mutation_condition_tests {
             RequestBuilder::new("http://localhost/active/child", "MKCOL".parse().unwrap()).build();
         assert!(crate::hoops::auth::check_auth(&snapshot, &config).is_none());
         {
-            let _guard = MUTATION_LOCK.blocking_lock();
+            let _guard = config.mutation_lock.blocking_lock();
             crate::util::namespace::rename_no_replace(&parent, &fixture.path().join("retired"))
                 .unwrap();
         }
@@ -2127,7 +2332,7 @@ mod remaining_mutation_condition_tests {
                     && !config.is_symlink_denied(link, &initial)
             );
             {
-                let _guard = MUTATION_LOCK.blocking_lock();
+                let _guard = config.mutation_lock.blocking_lock();
                 crate::util::namespace::rename_no_replace(
                     &root.join("active"),
                     &root.join("retired"),
@@ -2232,7 +2437,7 @@ mod remaining_mutation_condition_tests {
         assert_eq!(response.status_code, Some(StatusCode::SERVICE_UNAVAILABLE));
         assert!(!fixture.path().join("collection").exists());
         drop(permits);
-        let guard = MUTATION_LOCK.lock().await;
+        let guard = config.mutation_lock.lock().await;
         let request = tokio::spawn(async move {
             RequestBuilder::new("http://localhost/collection", "MKCOL".parse().unwrap())
                 .send(&service)
@@ -2734,7 +2939,7 @@ mod proppatch_tests {
         let snapshot = request("").build();
         assert!(crate::hoops::auth::check_auth(&snapshot, &config).is_none());
         {
-            let _guard = MUTATION_LOCK.blocking_lock();
+            let _guard = config.mutation_lock.blocking_lock();
             crate::util::namespace::rename_no_replace(&path, &directory.path().join("retired"))
                 .unwrap();
         }
@@ -2789,7 +2994,7 @@ mod proppatch_tests {
             // Model a separate authorized namespace operation between the early
             // check and commit, using the same publication helpers and lock.
             {
-                let _guard = MUTATION_LOCK.blocking_lock();
+                let _guard = config.mutation_lock.blocking_lock();
                 crate::util::namespace::rename_no_replace(
                     &root.join("active"),
                     &root.join("retired"),
@@ -2858,7 +3063,7 @@ mod proppatch_tests {
         assert_eq!(initial, original);
         let before = fs::metadata(&original).unwrap().modified().unwrap();
         {
-            let _guard = MUTATION_LOCK.blocking_lock();
+            let _guard = config.mutation_lock.blocking_lock();
             crate::util::namespace::rename_no_replace(
                 &directory.path().join("active"),
                 &directory.path().join("retired"),
@@ -2906,7 +3111,7 @@ mod proppatch_tests {
         let before = fs::metadata(&path).unwrap().modified().unwrap();
         let config = config(directory.path(), &["-w", "-d"]);
         let service = Service::new(crate::build_router(config.clone()));
-        let guard = crate::util::write_conditions::MUTATION_LOCK.lock().await;
+        let guard = config.mutation_lock.lock().await;
         let task = tokio::spawn(async move {
             request(r#"<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:"><D:set><D:prop><Z:Win32LastModifiedTime>2020-09-13T12:26:40Z</Z:Win32LastModifiedTime></D:prop></D:set></D:propertyupdate>"#)
                 .send(&service)
@@ -3417,5 +3622,279 @@ mod control_header_tests {
             );
             assert_eq!(directory.path().join("source").exists(), method == "COPY");
         }
+    }
+}
+
+#[cfg(test)]
+mod unlocked_copy_and_metrics_tests {
+    use std::time::Duration;
+
+    use salvo::test::{RequestBuilder, ResponseExt, TestClient};
+
+    use super::*;
+    use crate::test_support::{TestDir, config};
+
+    #[tokio::test]
+    async fn paused_copy_phase_allows_concurrent_reads_and_disjoint_writes_while_guarding_overlapping_deletes()
+     {
+        let fixture = TestDir::new();
+        let src_dir = fixture.path().join("src_dir");
+        let dst_dir = fixture.path().join("dst_dir");
+        fs::create_dir(&src_dir).unwrap();
+        fs::create_dir(&dst_dir).unwrap();
+        let source_payload = b"large webdav source payload\n".repeat(4096);
+        fs::write(src_dir.join("large.bin"), &source_payload).unwrap();
+
+        let cfg = config(fixture.path(), &["-w", "-d", "-e"]);
+        let service = Arc::new(Service::new(crate::build_router(cfg.clone())));
+
+        let (phase2_tx, phase2_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+
+        let copy_cfg = cfg.clone();
+        let copy_task = tokio::spawn(async move {
+            let mut snapshot = RequestBuilder::new(
+                "http://localhost/src_dir/large.bin",
+                "COPY".parse().unwrap(),
+            )
+            .add_header("Destination", "/dst_dir/copied.bin", true)
+            .build();
+            let work_cfg = copy_cfg.clone();
+            mutation_transaction(&copy_cfg, move |guard| {
+                let mut response = Response::new();
+                copy_move_work_with_copier(
+                    &mut snapshot,
+                    &work_cfg,
+                    &mut response,
+                    false,
+                    guard,
+                    move |from, to| {
+                        phase2_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        fs::copy(from, to).map(|_| ())
+                    },
+                );
+                response
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), phase2_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // `mutation_lock` must be completely unheld while Phase 2 copies data.
+        assert!(cfg.mutation_lock.try_lock().is_ok());
+
+        // 1. Concurrent GET on the source file itself completes immediately.
+        let mut get_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            TestClient::get("http://localhost/src_dir/large.bin").send(&*service),
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_res.status_code, Some(StatusCode::OK));
+        assert_eq!(
+            get_res.take_bytes(None).await.unwrap().as_ref(),
+            source_payload.as_slice()
+        );
+
+        // 2. Concurrent PROPFIND on the source file itself completes immediately.
+        let propfind_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            RequestBuilder::new(
+                "http://localhost/src_dir/large.bin",
+                "PROPFIND".parse().unwrap(),
+            )
+            .add_header("Depth", "0", true)
+            .send(&*service),
+        )
+        .await
+        .unwrap();
+        assert_eq!(propfind_res.status_code, Some(StatusCode::MULTI_STATUS));
+
+        // 3. Concurrent PUT to a disjoint path completes immediately.
+        let put_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            TestClient::put("http://localhost/disjoint/new.txt")
+                .body("disjoint concurrent write")
+                .send(&*service),
+        )
+        .await
+        .unwrap();
+        assert_eq!(put_res.status_code, Some(StatusCode::CREATED));
+        assert_eq!(
+            fs::read(fixture.path().join("disjoint/new.txt")).unwrap(),
+            b"disjoint concurrent write"
+        );
+
+        // 4. Concurrent DELETE on the source file AND on the destination parent wait for COPY.
+        let del_src_service = service.clone();
+        let delete_source = tokio::spawn(async move {
+            TestClient::delete("http://localhost/src_dir/large.bin")
+                .send(&*del_src_service)
+                .await
+        });
+        let del_dst_service = service.clone();
+        let delete_dest_parent = tokio::spawn(async move {
+            TestClient::delete("http://localhost/dst_dir")
+                .send(&*del_dst_service)
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !delete_source.is_finished(),
+            "DELETE on source must wait until in-flight COPY finishes"
+        );
+        assert!(
+            !delete_dest_parent.is_finished(),
+            "DELETE on destination parent must wait while staging is active"
+        );
+        assert!(src_dir.join("large.bin").is_file());
+        assert!(dst_dir.is_dir());
+
+        // Resume Phase 2 so COPY can enter Phase 3 and publish `/dst_dir/copied.bin`.
+        resume_tx.send(()).unwrap();
+
+        let copy_res = tokio::time::timeout(Duration::from_secs(2), copy_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(copy_res.status_code, Some(StatusCode::CREATED));
+
+        let del_src_res = tokio::time::timeout(Duration::from_secs(2), delete_source)
+            .await
+            .unwrap()
+            .unwrap();
+        let del_dst_res = tokio::time::timeout(Duration::from_secs(2), delete_dest_parent)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(del_src_res.status_code, Some(StatusCode::NO_CONTENT));
+        assert_eq!(del_dst_res.status_code, Some(StatusCode::NO_CONTENT));
+        assert!(!src_dir.join("large.bin").exists());
+        assert!(!dst_dir.exists());
+
+        for entry in crate::util::path::walk_dir(fixture.path()) {
+            let entry = entry.unwrap();
+            assert!(
+                !is_internal_name(entry.file_name()),
+                "orphaned internal staging entry: {}",
+                entry.path().display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn separate_server_instances_do_not_contend_on_mutation_lock() {
+        let dir_a = TestDir::new();
+        let dir_b = TestDir::new();
+        let cfg_a = config(dir_a.path(), &["-w", "-d"]);
+        let cfg_b = config(dir_b.path(), &["-w", "-d"]);
+        let _locked_a = cfg_a.mutation_lock.lock().await;
+
+        let service_b = Service::new(crate::build_router(cfg_b));
+        let mkcol_b = tokio::time::timeout(
+            Duration::from_secs(2),
+            RequestBuilder::new("http://localhost/independent", "MKCOL".parse().unwrap())
+                .send(&service_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mkcol_b.status_code, Some(StatusCode::CREATED));
+        assert!(dir_b.path().join("independent").is_dir());
+    }
+
+    #[tokio::test]
+    async fn server_metrics_track_encoded_cache_activity_and_503_rejections() {
+        let fixture = TestDir::new();
+        fs::write(
+            fixture.path().join("compressible.txt"),
+            "compressible text line\n".repeat(256),
+        )
+        .unwrap();
+        let mut high_entropy = vec![0u8; 4096];
+        getrandom::fill(&mut high_entropy).unwrap();
+        fs::write(fixture.path().join("incompressible.txt"), &high_entropy).unwrap();
+
+        let cfg = config(fixture.path(), &["-w", "-d"]);
+        let service = Service::new(crate::build_router(cfg.clone()));
+
+        assert_eq!(
+            cfg.metrics().snapshot(),
+            crate::config::ServerMetricsSnapshot::default()
+        );
+
+        // Cold and warm filesystem encoding cache lookups (positive).
+        for _ in 0..2 {
+            let mut res = TestClient::get("http://localhost/compressible.txt")
+                .add_header("Accept-Encoding", "gzip", true)
+                .send(&service)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+            assert_eq!(res.headers()["content-encoding"], "gzip");
+            res.take_bytes(None).await.unwrap();
+        }
+        assert_eq!(cfg.metrics().encoded_cache_fs_misses(), 1);
+        assert_eq!(cfg.metrics().encoded_cache_fs_hits(), 1);
+
+        // Cold and warm filesystem negative cache lookups (incompressible file).
+        for _ in 0..2 {
+            let mut res = TestClient::get("http://localhost/incompressible.txt")
+                .add_header("Accept-Encoding", "gzip", true)
+                .send(&service)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+            assert!(!res.headers().contains_key("content-encoding"));
+            res.take_bytes(None).await.unwrap();
+        }
+        assert_eq!(cfg.metrics().encoded_cache_fs_misses(), 2);
+        assert_eq!(cfg.metrics().encoded_cache_fs_negative_hits(), 1);
+
+        // Cold and warm generated directory listing encoding cache lookups.
+        for _ in 0..2 {
+            let mut res = TestClient::get("http://localhost/")
+                .add_header("Accept-Encoding", "gzip", true)
+                .send(&service)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+            assert_eq!(res.headers()["content-encoding"], "gzip");
+            res.take_bytes(None).await.unwrap();
+        }
+        assert_eq!(cfg.metrics().encoded_cache_gen_misses(), 1);
+        assert_eq!(cfg.metrics().encoded_cache_gen_hits(), 1);
+
+        // Pool saturation 503 rejection.
+        let permits = cfg
+            .blocking_jobs
+            .clone()
+            .acquire_many_owned(4)
+            .await
+            .unwrap();
+        let rejected_mkcol =
+            RequestBuilder::new("http://localhost/overloaded", "MKCOL".parse().unwrap())
+                .send(&service)
+                .await;
+        assert_eq!(
+            rejected_mkcol.status_code,
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(cfg.metrics().service_unavailable_total(), 1);
+        drop(permits);
+
+        // Shutdown admission 503 rejection.
+        cfg.close_admission();
+        let rejected_shutdown = TestClient::get("http://localhost/compressible.txt")
+            .send(&service)
+            .await;
+        assert_eq!(
+            rejected_shutdown.status_code,
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(cfg.metrics().service_unavailable_total(), 2);
     }
 }

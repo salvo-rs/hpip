@@ -8,8 +8,6 @@ use salvo::prelude::*;
 use tokio::io::AsyncWriteExt;
 
 use crate::config::AppConfig;
-#[cfg(test)]
-use crate::util::write_conditions::MUTATION_LOCK;
 use crate::util::write_conditions::{
     MutationAborted, MutationGuard, WriteConditions, mutation_transaction,
 };
@@ -302,6 +300,7 @@ pub async fn handle_put(req: &mut Request, depot: &mut Depot, res: &mut Response
             });
         }
         Err(UploadError::Io(e)) => {
+            config.metrics.record_service_unavailable();
             crate::config::log_msg(config.log, &format!("{} File not created. {}", remote, e));
             res.status_code(StatusCode::SERVICE_UNAVAILABLE);
             res.render(Text::Html(error_html_text(
@@ -591,7 +590,7 @@ mod publication_lifetime_tests {
 
         let fixture = TestDir::new();
         let config = config(fixture.path(), &["-w"]);
-        let writer = MUTATION_LOCK.lock().await;
+        let writer = config.mutation_lock.lock().await;
         let mut requests = Vec::new();
         for index in 0..4 {
             let request_config = config.clone();
@@ -708,7 +707,7 @@ mod publication_lifetime_tests {
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
         assert!(
-            tokio::time::timeout(Duration::from_millis(20), MUTATION_LOCK.lock())
+            tokio::time::timeout(Duration::from_millis(20), config.mutation_lock.lock())
                 .await
                 .is_err()
         );
@@ -725,7 +724,7 @@ mod publication_lifetime_tests {
             .await
             .unwrap()
             .unwrap();
-        let _guard = tokio::time::timeout(Duration::from_secs(2), MUTATION_LOCK.lock())
+        let _guard = tokio::time::timeout(Duration::from_secs(2), config.mutation_lock.lock())
             .await
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"complete replacement");
@@ -739,7 +738,7 @@ mod publication_lifetime_tests {
         std::fs::write(&path, b"original").unwrap();
         let config = config(fixture.path(), &["-w"]);
         let (pending, file) = staged(&path).await;
-        let _guard = MUTATION_LOCK.lock().await;
+        let _guard = config.mutation_lock.lock().await;
         let request_config = config.clone();
         let destination = path.clone();
         let request = tokio::spawn(async move {
@@ -909,7 +908,8 @@ mod namespace_upload_tests {
         let prepared = fixture.path().join("prepared");
         std::fs::create_dir(&prepared).unwrap();
         std::fs::write(prepared.join("member"), b"preserved collection").unwrap();
-        let service = Service::new(crate::build_router(config(fixture.path(), &["-w"])));
+        let cfg = config(fixture.path(), &["-w"]);
+        let service = Service::new(crate::build_router(cfg.clone()));
         let (request, entered, release) = paused_request("/file");
         let job = tokio::spawn(async move { service.handle(request).await });
         tokio::time::timeout(std::time::Duration::from_secs(2), entered)
@@ -917,7 +917,7 @@ mod namespace_upload_tests {
             .unwrap()
             .unwrap();
         {
-            let _guard = MUTATION_LOCK.lock().await;
+            let _guard = cfg.mutation_lock.lock().await;
             crate::util::namespace::rename_no_replace(&target, &fixture.path().join("retired"))
                 .unwrap();
             crate::util::namespace::rename_no_replace(&prepared, &target).unwrap();
@@ -968,7 +968,8 @@ mod namespace_upload_tests {
                 "no-follow" => vec!["-w", "-s"],
                 _ => vec!["-w", "-r"],
             };
-            let service = Service::new(crate::build_router(config(&root, &flags)));
+            let cfg = config(&root, &flags);
+            let service = Service::new(crate::build_router(cfg.clone()));
             let (request, entered, release) = paused_request("/active/alias/file");
             let job = tokio::spawn(async move { service.handle(request).await });
             tokio::time::timeout(std::time::Duration::from_secs(2), entered)
@@ -976,7 +977,7 @@ mod namespace_upload_tests {
                 .unwrap()
                 .unwrap();
             {
-                let _guard = MUTATION_LOCK.lock().await;
+                let _guard = cfg.mutation_lock.lock().await;
                 crate::util::namespace::rename_no_replace(
                     &root.join("active"),
                     &root.join("retired"),
@@ -1040,7 +1041,8 @@ mod namespace_upload_tests {
             fixture.path().join("prepared/alias"),
         )
         .unwrap();
-        let service = Service::new(crate::build_router(config(fixture.path(), &["-w"])));
+        let cfg = config(fixture.path(), &["-w"]);
+        let service = Service::new(crate::build_router(cfg.clone()));
         let (request, entered, release) = paused_request("/active/alias/file");
         let job = tokio::spawn(async move { service.handle(request).await });
         tokio::time::timeout(std::time::Duration::from_secs(2), entered)
@@ -1048,7 +1050,7 @@ mod namespace_upload_tests {
             .unwrap()
             .unwrap();
         {
-            let _guard = MUTATION_LOCK.lock().await;
+            let _guard = cfg.mutation_lock.lock().await;
             crate::util::namespace::rename_no_replace(
                 &fixture.path().join("active"),
                 &fixture.path().join("retired"),

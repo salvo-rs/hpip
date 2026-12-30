@@ -488,21 +488,32 @@ pub(super) async fn encoded_file_job(
     remote: &str,
 ) -> Option<EncodedFile> {
     if let Some(cached) = cached_file_encoding(config, path, etag, encoding) {
+        if cached.is_some() {
+            config.metrics.record_encoded_cache_fs_hit();
+        } else {
+            config.metrics.record_encoded_cache_fs_negative_hit();
+        }
         return cached;
     }
-    let mut source = source.try_clone().await.ok()?.into_std().await;
+    let Ok(cloned) = source.try_clone().await else {
+        config.metrics.record_encoded_cache_fs_miss();
+        return None;
+    };
+    let mut source = cloned.into_std().await;
     let work_config = config.clone();
     let path = path.to_path_buf();
     let etag = etag.to_owned();
     let remote = remote.to_owned();
-    config
+    let Some(job) = config
         .spawn_encode(move || {
             try_encoded_file(&work_config, &mut source, &path, &etag, encoding, &remote)
         })
-        .await?
         .await
-        .ok()
-        .flatten()
+    else {
+        config.metrics.record_encoded_cache_fs_miss();
+        return None;
+    };
+    job.await.ok().flatten()
 }
 
 fn try_encoded_file(
@@ -524,7 +535,10 @@ fn try_encoded_file(
     let hash = match hash {
         Some(h) => h,
         None => {
-            let h = file_hash_reader(source).ok()?;
+            let Ok(h) = file_hash_reader(source) else {
+                config.metrics.record_encoded_cache_fs_miss();
+                return None;
+            };
             config.remember_hash(index_key, h);
             h
         }
@@ -547,6 +561,7 @@ fn try_encoded_file(
                 if precise_time_ns().saturating_sub(atime.load(AtomicOrdering::Relaxed))
                     <= crate::config::NEGATIVE_CACHE_TTL_NS =>
             {
+                config.metrics.record_encoded_cache_fs_negative_hit();
                 return None;
             }
             Some(((_, false, _), _)) | None => None,
@@ -555,8 +570,11 @@ fn try_encoded_file(
     if let Some(path) = cached_path
         && let Some(encoded) = EncodedFile::open(&path)
     {
+        config.metrics.record_encoded_cache_fs_hit();
         return Some(encoded);
     }
+
+    config.metrics.record_encoded_cache_fs_miss();
 
     // Encode the file
     config.create_temp_dir(&config.encoded_temp_dir);
@@ -725,7 +743,7 @@ async fn handle_get_file_range(
 }
 
 /// Normalize one byte range before doing arithmetic or allocating buffers.
-fn parse_byte_range(header: &str, length: u64) -> Option<(u64, u64)> {
+pub(crate) fn parse_byte_range(header: &str, length: u64) -> Option<(u64, u64)> {
     if length == 0 {
         return None;
     }
@@ -779,7 +797,7 @@ fn handle_get_dir(
     req: &mut Request,
     res: &mut Response,
     config: &AppConfig,
-    guard: tokio::sync::MutexGuard<'static, ()>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
 ) {
     if let Some(response) = crate::hoops::auth::check_auth_path(req, config, req.uri().path()) {
         *res = response;
@@ -813,7 +831,7 @@ fn handle_dir_listing(
     config: &AppConfig,
     req_p: &Path,
     url_path: &str,
-    guard: tokio::sync::MutexGuard<'_, ()>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
 ) {
     let remote = req.remote_addr().to_string();
     // Empty URL segments are ignored during filesystem resolution. Use that
@@ -1192,10 +1210,12 @@ fn try_encode_generated_response(
             && let Some((enc_resp, atime)) = cache.get(&cache_key)
         {
             atime.store(precise_time_ns(), AtomicOrdering::Relaxed);
+            config.metrics.record_encoded_cache_gen_hit();
             return Some((enc_resp.clone(), encoding));
         }
     }
 
+    config.metrics.record_encoded_cache_gen_miss();
     // Encode
     let enc_resp = encode_str(body, encoding)?;
 
@@ -1713,7 +1733,7 @@ mod snapshot_tests {
             crate::test_support::config(dir.path(), &["-l", "--path-auth", "private=user:pass"]);
         let mut request = TestClient::get("http://localhost/alias/").build();
         {
-            let _guard = crate::util::write_conditions::MUTATION_LOCK.lock().await;
+            let _guard = config.mutation_lock.lock().await;
             assert!(matches!(
                 select_get_snapshot(&mut request, &config),
                 GetSnapshot::Directory
@@ -1723,7 +1743,7 @@ mod snapshot_tests {
         }
         let response = tokio::task::spawn_blocking(move || {
             let mut response = Response::new();
-            let guard = crate::util::write_conditions::MUTATION_LOCK.blocking_lock();
+            let guard = config.mutation_lock.clone().blocking_lock_owned();
             handle_get_dir(&mut request, &mut response, &config, guard);
             response
         })

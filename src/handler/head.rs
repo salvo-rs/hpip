@@ -43,6 +43,11 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
         super::get::file_encoding_candidate(req, &config, &path, length.unwrap())
     {
         let mut cached = super::get::cached_file_encoding(&config, &path, &etag, encoding);
+        match &cached {
+            Some(Some(_)) => config.metrics.record_encoded_cache_fs_hit(),
+            Some(None) => config.metrics.record_encoded_cache_fs_negative_hit(),
+            None => {}
+        }
         let specific_tag = ["if-match", "if-none-match"].iter().any(|name| {
             crate::util::entity_tag::request_tag_field(req, name)
                 .ok()
@@ -75,6 +80,8 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
                 )
                 .await,
             );
+        } else if cached.is_none() {
+            config.metrics.record_encoded_cache_fs_miss();
         }
         match cached {
             Some(Some(encoded)) => {
@@ -186,6 +193,7 @@ fn select_head_snapshot(
             match config.blocking_jobs.clone().try_acquire_owned() {
                 Ok(permit) => Some(permit),
                 Err(_) => {
+                    config.metrics.record_service_unavailable();
                     res.status_code(StatusCode::SERVICE_UNAVAILABLE);
                     return Err(Box::new(res));
                 }
