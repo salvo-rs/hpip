@@ -577,9 +577,9 @@ fn try_encoded_file(
         resp_p.set_extension(format!("{}.{}", ext_str, enc_ext));
     }
 
-    let pending = PendingEncoding(resp_p.with_extension(format!("{}.partial", enc_ext)));
-    if encode_open_file(source.try_clone().ok()?, &pending.0, encoding) {
-        let resp_meta = pending.0.metadata().ok()?;
+    let pending = PendingEncoding::new(resp_p.with_extension(format!("{}.partial", enc_ext)));
+    if encode_open_file(source.try_clone().ok()?, pending.path(), encoding) {
+        let resp_meta = pending.path().metadata().ok()?;
         let resp_len = resp_meta.len();
         let orig_len = source
             .metadata()
@@ -590,28 +590,21 @@ fn try_encoded_file(
         if gain < MIN_ENCODING_GAIN || resp_len > config.encoded_filesystem_limit {
             // Not worth keeping
             config.cache_negative(cache_key);
-            let _ = std::fs::remove_file(&resp_p);
             return None;
         }
 
-        log_msg(
-            config.log,
-            &format!(
-                "{} encoded as {} for {:.1}% ratio",
-                remote,
-                encoding_name(encoding),
-                gain * 100.0
-            ),
-        );
-
-        std::fs::rename(&pending.0, &resp_p).ok()?;
-        let encoded = EncodedFile::open(&resp_p)?;
-        if !config.cache_file(cache_key, resp_p.clone(), resp_len) {
-            let _ = std::fs::remove_file(&resp_p);
-            return None;
+        if let Some(encoded) = finalize_encoded_file(config, cache_key, pending, resp_p) {
+            log_msg(
+                config.log,
+                &format!(
+                    "{} encoded as {} for {:.1}% ratio",
+                    remote,
+                    encoding_name(encoding),
+                    gain * 100.0
+                ),
+            );
+            return Some(encoded);
         }
-
-        return Some(encoded);
     }
 
     log_msg(
@@ -625,6 +618,73 @@ fn try_encoded_file(
     None
 }
 
+trait EncodedFinalizeOps {
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn open(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::File::open(path)
+    }
+
+    fn metadata_len(&self, file: &std::fs::File) -> std::io::Result<u64> {
+        Ok(file.metadata()?.len())
+    }
+
+    fn admit_cache(
+        &self,
+        config: &AppConfig,
+        cache_key: (blake3::Hash, EncodingType),
+        path: PathBuf,
+        length: u64,
+    ) -> bool {
+        config.cache_file(cache_key, path, length)
+    }
+}
+
+struct RealEncodedFinalizeOps;
+
+impl EncodedFinalizeOps for RealEncodedFinalizeOps {}
+
+fn finalize_encoded_file(
+    config: &AppConfig,
+    cache_key: (blake3::Hash, EncodingType),
+    pending: PendingEncoding,
+    final_path: PathBuf,
+) -> Option<EncodedFile> {
+    #[cfg(test)]
+    if let Some(ops) = encoding_cleanup_tests::fault_ops_for(config) {
+        return finalize_encoded_file_with(config, cache_key, pending, final_path, &ops);
+    }
+    finalize_encoded_file_with(
+        config,
+        cache_key,
+        pending,
+        final_path,
+        &RealEncodedFinalizeOps,
+    )
+}
+
+fn finalize_encoded_file_with<O: EncodedFinalizeOps>(
+    config: &AppConfig,
+    cache_key: (blake3::Hash, EncodingType),
+    pending: PendingEncoding,
+    final_path: PathBuf,
+    ops: &O,
+) -> Option<EncodedFile> {
+    // Declare `pending` before `encoded` so reverse local drop order always closes
+    // the opened file handle before `PendingEncoding::drop` unlinks `final_path`.
+    let mut pending = pending;
+    pending.promote_to(&final_path, ops).ok()?;
+    let encoded = EncodedFile::open_with(&final_path, ops)?;
+    if !ops.admit_cache(config, cache_key, final_path, encoded.length) {
+        drop(encoded);
+        return None;
+    }
+    pending.disarm();
+    Some(encoded)
+}
+
 /// Opening before releasing the job keeps the representation alive across eviction.
 pub(super) struct EncodedFile {
     file: std::fs::File,
@@ -633,19 +693,55 @@ pub(super) struct EncodedFile {
 
 impl EncodedFile {
     fn open(path: &Path) -> Option<Self> {
-        let file = std::fs::File::open(path).ok()?;
-        let length = file.metadata().ok()?.len();
+        Self::open_with(path, &RealEncodedFinalizeOps)
+    }
+
+    fn open_with<O: EncodedFinalizeOps>(path: &Path, ops: &O) -> Option<Self> {
+        let file = ops.open(path).ok()?;
+        let length = ops.metadata_len(&file).ok()?;
         Some(Self { file, length })
     }
 }
 
-struct PendingEncoding(PathBuf);
+struct PendingEncoding(Option<PathBuf>);
+
+impl PendingEncoding {
+    fn new(partial_path: PathBuf) -> Self {
+        Self(Some(partial_path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0
+            .as_deref()
+            .expect("pending encoding path remains armed until cache admission")
+    }
+
+    fn promote_to<O: EncodedFinalizeOps>(
+        &mut self,
+        final_path: &Path,
+        ops: &O,
+    ) -> std::io::Result<()> {
+        ops.rename(self.path(), final_path)?;
+        self.0 = Some(final_path.to_path_buf());
+        Ok(())
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for PendingEncoding {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "encoding_cleanup_tests.rs"]
+mod encoding_cleanup_tests;
 
 async fn handle_get_file_range(
     req: &mut Request,
