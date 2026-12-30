@@ -404,7 +404,7 @@ mod commit_tests {
     }
 
     fn assert_no_internal_entries(root: &std::path::Path) {
-        for entry in walkdir::WalkDir::new(root) {
+        for entry in crate::util::path::walk_dir(root) {
             let entry = entry.unwrap();
             assert!(
                 !is_internal_name(entry.file_name()),

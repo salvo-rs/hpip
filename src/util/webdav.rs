@@ -2,8 +2,9 @@ use std::io::{Error as IoError, Result as IoResult};
 use std::path::Path;
 use std::{fmt, fs};
 
-use walkdir::WalkDir;
 use xml::name::Name as XmlName;
+
+use super::path::walk_dir;
 
 macro_rules! xml_name {
     ($ns:expr, $ln:expr) => {
@@ -164,7 +165,7 @@ pub fn copy_dir_with_policy(
 
     let mut errors = Vec::new();
     let mut copied_symlinks = Vec::new();
-    for entry in WalkDir::new(from)
+    for entry in walk_dir(from)
         .min_depth(1)
         .into_iter()
         .filter_entry(|entry| !super::path::is_internal_name(entry.file_name()))
@@ -183,10 +184,10 @@ pub fn copy_dir_with_policy(
                 continue;
             }
         };
-        let source_metadata = match entry.metadata() {
+        let source_metadata = match fs::symlink_metadata(entry.path()) {
             Ok(md) => md,
             Err(err) => {
-                errors.push((err.into(), entry.path().to_string_lossy().into_owned()));
+                errors.push((err, entry.path().to_string_lossy().into_owned()));
                 continue;
             }
         };
@@ -229,10 +230,9 @@ pub fn copy_dir_with_policy(
                 errors.push((error, relative_path.to_string_lossy().into_owned()));
             }
         } else if source_metadata.is_dir() {
-            if let Err(e) = fs::create_dir(&target_path) {
-                errors.push((e, relative_path.to_string_lossy().into_owned()));
-            }
-            if let Err(e) = fs::set_permissions(&target_path, source_metadata.permissions()) {
+            if let Err(e) = fs::create_dir(&target_path)
+                .and_then(|()| fs::set_permissions(&target_path, source_metadata.permissions()))
+            {
                 errors.push((e, relative_path.to_string_lossy().into_owned()));
             }
         } else if source_metadata.is_file() {
@@ -411,6 +411,23 @@ mod copy_tests {
         assert!(copy_dir(&from, &to).unwrap().is_empty());
         assert_eq!(fs::read(to.join("nested/file")).unwrap(), b"visible");
         assert_eq!(fs::read_dir(to.join("nested")).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_nested_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = TestDir::new();
+        let from = directory.path().join("source");
+        let to = directory.path().join("copy");
+        let nested = from.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o710)).unwrap();
+
+        assert!(copy_dir(&from, &to).unwrap().is_empty());
+        let copied = fs::metadata(to.join("nested")).unwrap();
+        assert_eq!(copied.permissions().mode() & 0o777, 0o710);
     }
 
     #[cfg(unix)]

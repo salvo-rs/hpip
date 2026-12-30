@@ -10,7 +10,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use salvo::prelude::*;
 use tar::{Builder as TarBuilder, EntryType as TarEntryType, Header as TarHeader};
-use walkdir::WalkDir;
 use zip::CompressionMethod as ZipCompressionMethod;
 use zip::write::{FullFileOptions as ZipFileOptions, ZipWriter};
 
@@ -813,7 +812,7 @@ fn write_tar_body<W: ArchiveOutput>(path: &Path, output: W) -> IoResult<W> {
     #[cfg(unix)]
     let mut links = BTreeMap::<(u64, u64), PathBuf>::new();
 
-    for entry in WalkDir::new(path)
+    for entry in walk_dir(path)
         .follow_links(false)
         .follow_root_links(false)
         .into_iter()
@@ -928,7 +927,7 @@ fn write_zip_body<W: ArchiveOutput>(path: &Path, allow_encoding: bool, output: W
     output.member(path)?;
     let mut zip = ZipWriter::new_stream(output);
 
-    for entry in WalkDir::new(path)
+    for entry in walk_dir(path)
         .follow_links(false)
         .follow_root_links(false)
         .into_iter()
