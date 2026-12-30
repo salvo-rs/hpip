@@ -12,6 +12,7 @@ use crate::options::{LogLevel, Options, WebDavLevel};
 
 pub const MAX_CACHE_ENTRIES: usize = 4096;
 pub const NEGATIVE_CACHE_TTL_NS: u64 = 300 * 1_000_000_000;
+pub const BLOCKING_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub type CacheT<Cnt> = HashMap<(blake3::Hash, EncodingType), (Cnt, AtomicU64)>;
 
@@ -49,11 +50,13 @@ pub struct AppConfig {
     pub request_bandwidth: Option<NonZeroU64>,
 
     pub blocking_jobs: std::sync::Arc<tokio::sync::Semaphore>,
+    pub encode_jobs: std::sync::Arc<tokio::sync::Semaphore>,
     pub archive_jobs: std::sync::Arc<tokio::sync::Semaphore>,
     pub read_snapshot_jobs: std::sync::Arc<tokio::sync::Semaphore>,
     pub requests: std::sync::Arc<crate::request_lifecycle::RequestTracker>,
     accepting_blocking_jobs: AtomicBool,
     stopped_read_snapshots: tokio::sync::Notify,
+    pub(crate) in_flight_deletes: crate::util::write_conditions::InFlightDeletes,
     pub encoding_gates: [Mutex<()>; 64],
     pub cache_gen: RwLock<CacheT<Vec<u8>>>,
     pub cache_fs_files: RwLock<HashMap<String, blake3::Hash>>,
@@ -69,6 +72,13 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    /// Returns true if the user configured a custom response header with the given name.
+    pub fn has_additional_header(&self, name: &str) -> bool {
+        self.additional_headers
+            .iter()
+            .any(|(configured, _)| configured.eq_ignore_ascii_case(name))
+    }
+
     /// Returns true if a symlink should be denied access based on follow/sandbox settings.
     pub fn is_symlink_denied(&self, symlink: bool, path: &Path) -> bool {
         symlink
@@ -137,11 +147,13 @@ impl AppConfig {
                 "encoded",
             ),
             blocking_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            encode_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             archive_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             read_snapshot_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             requests: Default::default(),
             accepting_blocking_jobs: AtomicBool::new(true),
             stopped_read_snapshots: tokio::sync::Notify::new(),
+            in_flight_deletes: Default::default(),
             encoding_gates: std::array::from_fn(|_| Mutex::new(())),
             cache_gen: Default::default(),
             cache_fs: Default::default(),
@@ -170,6 +182,39 @@ impl AppConfig {
         self.spawn_in_pool(&self.blocking_jobs, work)
     }
 
+    /// Queue short metadata and mutation operations briefly before rejecting bursts.
+    pub async fn spawn_blocking_queued<F, R>(&self, work: F) -> Option<tokio::task::JoinHandle<R>>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.spawn_blocking_with_timeout(work, BLOCKING_QUEUE_TIMEOUT)
+            .await
+    }
+
+    pub async fn spawn_blocking_with_timeout<F, R>(
+        &self,
+        work: F,
+        timeout: std::time::Duration,
+    ) -> Option<tokio::task::JoinHandle<R>>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.spawn_in_pool_with_timeout(&self.blocking_jobs, work, timeout)
+            .await
+    }
+
+    /// Isolate expensive cold file compression from short metadata and mutation workers.
+    pub async fn spawn_encode<F, R>(&self, work: F) -> Option<tokio::task::JoinHandle<R>>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.spawn_in_pool_with_timeout(&self.encode_jobs, work, BLOCKING_QUEUE_TIMEOUT)
+            .await
+    }
+
     /// Short namespace snapshots must stay available when encoders or archives are busy.
     pub async fn spawn_read_snapshot<F, R>(&self, work: F) -> Option<tokio::task::JoinHandle<R>>
     where
@@ -189,6 +234,20 @@ impl AppConfig {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
+        self.spawn_in_pool_with_timeout(&self.read_snapshot_jobs, work, timeout)
+            .await
+    }
+
+    async fn spawn_in_pool_with_timeout<F, R>(
+        &self,
+        pool: &std::sync::Arc<tokio::sync::Semaphore>,
+        work: F,
+        timeout: std::time::Duration,
+    ) -> Option<tokio::task::JoinHandle<R>>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
         // Wait before spawning, so ordinary bursts queue asynchronously rather
         // than creating unbounded blocking jobs or immediately failing with 503.
         let stopped = self.stopped_read_snapshots.notified();
@@ -200,7 +259,7 @@ impl AppConfig {
         let permit = tokio::select! {
             biased;
             _ = stopped => return None,
-            permit = tokio::time::timeout(timeout, self.read_snapshot_jobs.clone().acquire_owned()) => permit.ok()?.ok()?,
+            permit = tokio::time::timeout(timeout, pool.clone().acquire_owned()) => permit.ok()?.ok()?,
         };
         if !self.accepting_blocking_jobs.load(AtomicOrdering::SeqCst) {
             return None;
@@ -262,6 +321,7 @@ impl AppConfig {
         self.accepting_blocking_jobs
             .store(false, AtomicOrdering::SeqCst);
         self.stopped_read_snapshots.notify_waiters();
+        self.in_flight_deletes.notify_shutdown();
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -286,6 +346,7 @@ impl AppConfig {
         // futures after try_serve returned. They must not outlive temp cleanup.
         self.requests.wait_idle().await;
         let _all_jobs = self.blocking_jobs.clone().acquire_many_owned(4).await;
+        let _all_encodes = self.encode_jobs.clone().acquire_many_owned(4).await;
         let _all_archives = self.archive_jobs.clone().acquire_many_owned(4).await;
         let _all_snapshots = self.read_snapshot_jobs.clone().acquire_many_owned(4).await;
     }
@@ -620,24 +681,29 @@ impl AppConfig {
 }
 
 pub fn log_msg(log: (bool, bool, bool), msg: &str) {
-    if log.0 {
-        if log.2 {
-            // coloured
-            use colored::Colorize;
-            if log.1 {
-                print!(
-                    "{} ",
-                    format!("[{}]", crate::util::time::now_local_formatted()).cyan()
-                );
-            }
-            println!("{}", msg);
-        } else {
-            if log.1 {
-                print!("[{}] ", crate::util::time::now_local_formatted());
-            }
-            println!("{}", msg);
-        }
+    if !log.0 {
+        return;
     }
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    let _ = match (log.1, log.2) {
+        (true, true) => {
+            use colored::Colorize;
+            writeln!(
+                stdout,
+                "{} {msg}",
+                format!("[{}]", crate::util::time::now_local_formatted()).cyan()
+            )
+        }
+        (true, false) => {
+            writeln!(
+                stdout,
+                "[{}] {msg}",
+                crate::util::time::now_local_formatted()
+            )
+        }
+        (false, _) => writeln!(stdout, "{msg}"),
+    };
 }
 
 #[cfg(test)]
@@ -917,5 +983,49 @@ mod cache_budget_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn short_blocking_queue_absorbs_transient_bursts_and_drains_encode_pool() {
+        let dir = crate::test_support::TestDir::new();
+        let config = crate::test_support::config(dir.path(), &[]);
+        let permits = config
+            .blocking_jobs
+            .clone()
+            .acquire_many_owned(4)
+            .await
+            .unwrap();
+        let waiter_config = config.clone();
+        let queued = tokio::spawn(async move {
+            waiter_config
+                .spawn_blocking_queued(|| 42)
+                .await
+                .unwrap()
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        drop(permits);
+        assert_eq!(queued.await.unwrap(), 42);
+
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let encode = config
+            .spawn_encode(move || {
+                started.send(()).unwrap();
+                wait_release.recv().unwrap();
+            })
+            .await
+            .unwrap();
+        ready.await.unwrap();
+        let drain_config = config.clone();
+        let drain = tokio::spawn(async move { drain_config.drain_blocking_jobs().await });
+        while !config.is_shutting_down() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!drain.is_finished());
+        release.send(()).unwrap();
+        encode.await.unwrap();
+        drain.await.unwrap();
     }
 }

@@ -208,7 +208,7 @@ fn write_deflate(input: impl io::Read, output: impl Write) -> io::Result<()> {
 // Brotli
 fn brotli_params() -> BrotliEncoderParams {
     BrotliEncoderParams {
-        quality: 9,
+        quality: 5,
         ..Default::default()
     }
 }

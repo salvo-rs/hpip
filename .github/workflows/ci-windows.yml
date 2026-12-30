@@ -41,23 +41,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.checkout_ref || github.sha }}
-      - uses: ./.github/actions/build-environment
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.99.0
           components: clippy
-      - name: Verify Cargo output directory
+      - name: Locate Cargo output directory
+        id: cargo
         shell: pwsh
         run: |
           $metadata = cargo +1.99.0 metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
-          foreach ($directory in @($metadata.target_directory, $metadata.build_directory)) {
-            if (-not $directory) { continue }
-            $actual = [IO.Path]::GetFullPath($directory).Replace('\', '/')
-            if (-not $actual.StartsWith('D:/BuildCache/hpip-ci/', [StringComparison]::OrdinalIgnoreCase)) {
-              throw "Cargo output must remain on D: $actual"
-            }
-          }
+          "target=$($metadata.target_directory)" >> $env:GITHUB_OUTPUT
       - name: Check all targets
         run: cargo +1.99.0 check --locked --all-targets
       - name: Strict Clippy
@@ -74,5 +68,5 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: hpip-x86_64-pc-windows-msvc
-          path: ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/hpip.exe
+          path: ${{ steps.cargo.outputs.target }}/x86_64-pc-windows-msvc/release/hpip.exe
           if-no-files-found: error

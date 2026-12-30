@@ -13,7 +13,6 @@ pub mod put;
 mod read_snapshot;
 mod representation;
 pub mod rfsapi;
-pub mod trace;
 pub mod webdav;
 
 // Each entry binds one verb to its enablement condition and its handler.

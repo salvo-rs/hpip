@@ -46,7 +46,9 @@ pub async fn check_tree_auth_async(
     *snapshot.remote_addr_mut() = req.remote_addr().clone();
     let path = url_path.to_owned();
     let work_config = config.clone();
-    let Some(job) = config.spawn_blocking(move || check_tree_auth(&snapshot, &work_config, &path))
+    let Some(job) = config
+        .spawn_blocking_queued(move || check_tree_auth(&snapshot, &work_config, &path))
+        .await
     else {
         return Some(tree_worker_error(StatusCode::SERVICE_UNAVAILABLE));
     };
@@ -140,6 +142,40 @@ fn collection_error(message: &'static str) -> Response {
 
 type Credentials = (String, Option<String>);
 
+fn constant_time_digest_eq(left: &blake3::Hash, right: &blake3::Hash) -> u8 {
+    let mut diff = 0u8;
+    for (&a, &b) in left.as_bytes().iter().zip(right.as_bytes()) {
+        diff |= a ^ b;
+    }
+    u8::from(std::hint::black_box(diff) == 0)
+}
+
+fn hash_optional_secret(secret: Option<&str>) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    match secret {
+        Some(value) => {
+            hasher.update(&[1]);
+            hasher.update(value.as_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+    hasher.finalize()
+}
+
+fn credentials_match(expected: &Credentials, supplied: &Credentials) -> bool {
+    let user_eq = constant_time_digest_eq(
+        &blake3::hash(expected.0.as_bytes()),
+        &blake3::hash(supplied.0.as_bytes()),
+    );
+    let pass_eq = constant_time_digest_eq(
+        &hash_optional_secret(expected.1.as_deref()),
+        &hash_optional_secret(supplied.1.as_deref()),
+    );
+    std::hint::black_box(user_eq & pass_eq) == 1
+}
+
 /// A decoded resource name is never percent-decoded a second time.
 pub fn check_decoded_auth(req: &Request, config: &AppConfig, path: &str) -> Option<Response> {
     if config.global_auth_data.is_none() && config.path_auth_data.is_empty() {
@@ -175,7 +211,11 @@ pub fn check_decoded_auth(req: &Request, config: &AppConfig, path: &str) -> Opti
     let url = req.uri().path().to_string();
 
     if let Some(credentials) = supplied_credentials(req) {
-        if required.iter().all(|expected| **expected == credentials) {
+        let mut matched = 1u8;
+        for expected in &required {
+            matched &= u8::from(credentials_match(expected, &credentials));
+        }
+        if std::hint::black_box(matched) == 1 {
             log_msg(
                 config.log,
                 &format!("{} correctly authorised to {} {}", remote, method, url),
@@ -920,6 +960,39 @@ mod tests {
         assert!(path_rule_matches("private/file.txt", "private"));
         assert!(path_rule_matches("private", "private"));
         assert!(!path_rule_matches("private-other/file.txt", "private"));
+    }
+
+    #[test]
+    fn constant_time_credentials_distinguish_prefixes_lengths_and_empty_secrets() {
+        let expected = (
+            "username".to_string(),
+            Some("s3cr3t:with:colons".to_string()),
+        );
+        assert!(credentials_match(&expected, &expected));
+        for wrong in [
+            (
+                "username".to_string(),
+                Some("s3cr3t:with:colon".to_string()),
+            ),
+            (
+                "username".to_string(),
+                Some("s3cr3t:with:colons!".to_string()),
+            ),
+            ("username".to_string(), None),
+            ("user".to_string(), Some("s3cr3t:with:colons".to_string())),
+            (
+                "username2".to_string(),
+                Some("s3cr3t:with:colons".to_string()),
+            ),
+        ] {
+            assert!(!credentials_match(&expected, &wrong), "{wrong:?}");
+        }
+        let passwordless = ("guest".to_string(), None);
+        assert!(credentials_match(&passwordless, &passwordless));
+        assert!(!credentials_match(
+            &passwordless,
+            &("guest".to_string(), Some(String::new()))
+        ));
     }
 
     #[cfg(windows)]

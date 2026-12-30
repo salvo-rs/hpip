@@ -23,7 +23,7 @@ Quickly host files and directories over HTTP with support for WebDAV, compressio
 
 ## Installation
 
-Rust 1.99 or newer is required. OpenSSL must be installed to import PKCS12
+Rust 1.95 or newer is required. OpenSSL must be installed to import PKCS12
 identities with `--ssl` or generate a certificate with `--gen-ssl`.
 
 ```bash

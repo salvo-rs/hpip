@@ -14,7 +14,7 @@ use crate::config::{AppConfig, log_msg};
 use crate::util::webdav::*;
 #[cfg(test)]
 use crate::util::write_conditions::MUTATION_LOCK;
-use crate::util::write_conditions::{WriteConditions, mutation_transaction};
+use crate::util::write_conditions::{MutationGuard, WriteConditions, mutation_transaction};
 use crate::util::*;
 
 fn default_xml_parser_config() -> XmlParserConfig {
@@ -89,7 +89,9 @@ pub async fn handle_propfind(req: &mut Request, depot: &mut Depot, res: &mut Res
         return;
     }
 
-    if !req_p.exists() || config.is_symlink_denied(symlink, &req_p) {
+    if (!req_p.exists() && !config.in_flight_deletes.overlaps_path(&req_p))
+        || config.is_symlink_denied(symlink, &req_p)
+    {
         set_error(
             res,
             StatusCode::NOT_FOUND,
@@ -490,14 +492,24 @@ fn write_prop_value<W: Write>(
                     &config.mime_type_overrides,
                 )))?;
             }
+            "getetag" => {
+                let Ok((_, etag)) = path_metadata_and_etag(path) else {
+                    return Ok(false);
+                };
+                out.write(XmlWEvent::start_element((
+                    WEBDAV_XML_NAMESPACE_DAV.0,
+                    "getetag",
+                )))?;
+                out.write(XmlWEvent::characters(&format!("\"{etag}\"")))?;
+            }
             "getlastmodified" => {
                 out.write(XmlWEvent::start_element((
                     WEBDAV_XML_NAMESPACE_DAV.0,
                     "getlastmodified",
                 )))?;
-                out.write(XmlWEvent::characters(&format_rfc3339(file_time_modified(
-                    meta,
-                ))))?;
+                out.write(XmlWEvent::characters(&format_http_date(
+                    file_time_modified(meta),
+                )))?;
             }
             "resourcetype" => {
                 out.write(XmlWEvent::start_element((
@@ -841,7 +853,7 @@ fn commit_proppatch(
         conditions,
         actionables,
         apply,
-        MUTATION_LOCK.blocking_lock(),
+        MutationGuard::blocking(config),
     )
 }
 
@@ -851,32 +863,42 @@ fn commit_proppatch_with_guard(
     conditions: &WriteConditions,
     actionables: &ProppatchActionables,
     apply: bool,
-    _guard: tokio::sync::MutexGuard<'static, ()>,
+    mut guard: MutationGuard<'_>,
 ) -> std::io::Result<Option<Response>> {
-    if let Some(response) = crate::hoops::auth::check_auth(req, config) {
-        return Ok(Some(response));
-    }
-    let segments: Vec<_> = req
-        .uri()
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let (path, symlink, invalid) = resolve_path(
-        &config.hosted_directory.1,
-        &segments,
-        config.follow_symlinks,
-    );
     let mut response = Response::new();
-    if invalid {
-        set_error(
-            &mut response,
-            StatusCode::BAD_REQUEST,
-            "400 Bad Request",
-            "Percent-encoding decoded to invalid UTF-8.",
+    let (path, symlink) = loop {
+        if let Some(response) = crate::hoops::auth::check_auth(req, config) {
+            return Ok(Some(response));
+        }
+        let segments: Vec<_> = req
+            .uri()
+            .path()
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (path, symlink, invalid) = resolve_path(
+            &config.hosted_directory.1,
+            &segments,
+            config.follow_symlinks,
         );
-        return Ok(Some(response));
-    }
+        if invalid {
+            set_error(
+                &mut response,
+                StatusCode::BAD_REQUEST,
+                "400 Bad Request",
+                "Percent-encoding decoded to invalid UTF-8.",
+            );
+            return Ok(Some(response));
+        }
+        match guard.wait_if_deleting(&[&path]) {
+            Ok(true) => continue,
+            Ok(false) => break (path, symlink),
+            Err(_) => {
+                response.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                return Ok(Some(response));
+            }
+        }
+    };
     if !path.exists() || config.is_symlink_denied(symlink, &path) {
         set_error(
             &mut response,
@@ -933,7 +955,9 @@ pub async fn handle_proppatch(req: &mut Request, depot: &mut Depot, res: &mut Re
         return;
     }
 
-    if !req_p.exists() || config.is_symlink_denied(symlink, &req_p) {
+    if (!req_p.exists() && !config.in_flight_deletes.overlaps_path(&req_p))
+        || config.is_symlink_denied(symlink, &req_p)
+    {
         set_error(
             res,
             StatusCode::NOT_FOUND,
@@ -1188,34 +1212,44 @@ fn commit_mkcol(
     config: &Arc<AppConfig>,
     conditions: &WriteConditions,
 ) -> std::io::Result<Response> {
-    commit_mkcol_with_guard(req, config, conditions, MUTATION_LOCK.blocking_lock())
+    commit_mkcol_with_guard(req, config, conditions, MutationGuard::blocking(config))
 }
 
 fn commit_mkcol_with_guard(
     req: &Request,
     config: &Arc<AppConfig>,
     conditions: &WriteConditions,
-    _guard: tokio::sync::MutexGuard<'static, ()>,
+    mut guard: MutationGuard<'_>,
 ) -> std::io::Result<Response> {
-    if let Some(response) = crate::hoops::auth::check_auth(req, config) {
-        return Ok(response);
-    }
-    let segments: Vec<_> = req
-        .uri()
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let (path, symlink, invalid) = resolve_path(
-        &config.hosted_directory.1,
-        &segments,
-        config.follow_symlinks,
-    );
     let mut response = Response::new();
-    if invalid {
-        response.status_code(StatusCode::BAD_REQUEST);
-        return Ok(response);
-    }
+    let (path, symlink) = loop {
+        if let Some(response) = crate::hoops::auth::check_auth(req, config) {
+            return Ok(response);
+        }
+        let segments: Vec<_> = req
+            .uri()
+            .path()
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (path, symlink, invalid) = resolve_path(
+            &config.hosted_directory.1,
+            &segments,
+            config.follow_symlinks,
+        );
+        if invalid {
+            response.status_code(StatusCode::BAD_REQUEST);
+            return Ok(response);
+        }
+        match guard.wait_if_deleting(&[&path]) {
+            Ok(true) => continue,
+            Ok(false) => break (path, symlink),
+            Err(_) => {
+                response.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                return Ok(response);
+            }
+        }
+    };
     if !path.parent().is_some_and(Path::is_dir) || config.is_symlink_denied(symlink, &path) {
         response.status_code(StatusCode::CONFLICT);
         return Ok(response);
@@ -1272,7 +1306,8 @@ pub async fn handle_mkcol(req: &mut Request, depot: &mut Depot, res: &mut Respon
         return;
     }
 
-    if !req_p.parent().map(|pp| pp.exists()).unwrap_or(true)
+    if (!req_p.parent().map(|pp| pp.exists()).unwrap_or(true)
+        && !config.in_flight_deletes.overlaps_path(&req_p))
         || config.is_symlink_denied(symlink, &req_p)
     {
         res.status_code(StatusCode::CONFLICT);
@@ -1372,7 +1407,7 @@ async fn handle_copy_move(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
 #[cfg(test)]
 fn copy_move_work(req: &mut Request, config: &Arc<AppConfig>, res: &mut Response, is_move: bool) {
-    copy_move_work_with_guard(req, config, res, is_move, MUTATION_LOCK.blocking_lock());
+    copy_move_work_with_guard(req, config, res, is_move, MutationGuard::blocking(config));
 }
 
 fn copy_move_work_with_guard(
@@ -1380,83 +1415,103 @@ fn copy_move_work_with_guard(
     config: &Arc<AppConfig>,
     res: &mut Response,
     is_move: bool,
-    _guard: tokio::sync::MutexGuard<'static, ()>,
+    mut guard: MutationGuard<'_>,
 ) {
     // Authorization, type/depth checks, and path resolution describe the same
     // namespace that will be changed, including every collection member.
-    if let Some(resp) = crate::hoops::auth::check_auth(req, config) {
-        *res = resp;
-        return;
-    }
+    let (url_path_raw, req_p, symlink, dest_path_str, dest_p, dest_symlink) = loop {
+        if let Some(resp) = crate::hoops::auth::check_auth(req, config) {
+            *res = resp;
+            return;
+        }
 
-    let url_path_raw = req.uri().path().to_string();
-    let segments: Vec<&str> = url_path_raw.split('/').filter(|s| !s.is_empty()).collect();
-    let (req_p, symlink, url_err) = resolve_path(
-        &config.hosted_directory.1,
-        &segments,
-        config.follow_symlinks,
-    );
-
-    if url_err {
-        set_error(
-            res,
-            StatusCode::BAD_REQUEST,
-            "400 Bad Request",
-            "Percent-encoding decoded to invalid UTF-8.",
+        let url_path_raw = req.uri().path().to_string();
+        let segments: Vec<&str> = url_path_raw.split('/').filter(|s| !s.is_empty()).collect();
+        let (req_p, symlink, url_err) = resolve_path(
+            &config.hosted_directory.1,
+            &segments,
+            config.follow_symlinks,
         );
-        return;
-    }
 
-    // Parse Destination header
-    let dest_url = match req
-        .headers()
-        .get("Destination")
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(d) => d.to_string(),
-        None => {
+        if url_err {
             set_error(
                 res,
                 StatusCode::BAD_REQUEST,
                 "400 Bad Request",
-                "Destination URL invalid or nonexistent.",
+                "Percent-encoding decoded to invalid UTF-8.",
             );
             return;
         }
-    };
 
-    let Some(dest_path_str) = local_destination_path(req, &dest_url) else {
-        set_error(
-            res,
-            StatusCode::BAD_REQUEST,
-            "400 Bad Request",
-            "Destination must be a local resource URL without a query.",
-        );
-        return;
-    };
-    if let Some(response) = crate::hoops::auth::check_auth_path(req, config, &dest_path_str) {
-        *res = response;
-        return;
-    }
-    let dest_segments: Vec<&str> = dest_path_str
-        .split('/')
-        .filter(|s: &&str| !s.is_empty())
-        .collect();
-    let (dest_p, dest_symlink, dest_url_err) = resolve_path(
-        &config.hosted_directory.1,
-        &dest_segments,
-        config.follow_symlinks,
-    );
+        // Parse Destination header
+        let dest_url = match req
+            .headers()
+            .get("Destination")
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(d) => d.to_string(),
+            None => {
+                set_error(
+                    res,
+                    StatusCode::BAD_REQUEST,
+                    "400 Bad Request",
+                    "Destination URL invalid or nonexistent.",
+                );
+                return;
+            }
+        };
 
-    if dest_url_err {
-        set_error(
-            res,
-            StatusCode::BAD_REQUEST,
-            "400 Bad Request",
-            "Percent-encoding decoded destination to invalid UTF-8.",
+        let Some(dest_path_str) = local_destination_path(req, &dest_url) else {
+            set_error(
+                res,
+                StatusCode::BAD_REQUEST,
+                "400 Bad Request",
+                "Destination must be a local resource URL without a query.",
+            );
+            return;
+        };
+        if let Some(response) = crate::hoops::auth::check_auth_path(req, config, &dest_path_str) {
+            *res = response;
+            return;
+        }
+        let dest_segments: Vec<&str> = dest_path_str
+            .split('/')
+            .filter(|s: &&str| !s.is_empty())
+            .collect();
+        let (dest_p, dest_symlink, dest_url_err) = resolve_path(
+            &config.hosted_directory.1,
+            &dest_segments,
+            config.follow_symlinks,
         );
-        return;
-    }
+
+        if dest_url_err {
+            set_error(
+                res,
+                StatusCode::BAD_REQUEST,
+                "400 Bad Request",
+                "Percent-encoding decoded destination to invalid UTF-8.",
+            );
+            return;
+        }
+
+        match guard.wait_if_deleting(&[&req_p, &dest_p]) {
+            Ok(true) => continue,
+            Ok(false) => {
+                break (
+                    url_path_raw,
+                    req_p,
+                    symlink,
+                    dest_path_str,
+                    dest_p,
+                    dest_symlink,
+                );
+            }
+            Err(_) => {
+                res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                return;
+            }
+        }
+    };
 
     let (depth, overwrite) = match (
         control_header(req, "Depth", Depth::Infinity, Depth::parse),
@@ -1514,7 +1569,9 @@ fn copy_move_work_with_guard(
         return;
     }
 
-    if !req_p.exists() || config.is_symlink_denied(symlink, &req_p) {
+    if (!req_p.exists() && !config.in_flight_deletes.overlaps_path(&req_p))
+        || config.is_symlink_denied(symlink, &req_p)
+    {
         set_error(
             res,
             StatusCode::NOT_FOUND,
@@ -1587,16 +1644,34 @@ fn copy_move_work_with_guard(
         return;
     }
 
+    let symlink_policy = if !config.follow_symlinks {
+        SymlinkCopyPolicy::DenyAll
+    } else if config.sandbox_symlinks {
+        SymlinkCopyPolicy::Sandbox(&config.hosted_directory.1)
+    } else {
+        SymlinkCopyPolicy::AllowAll
+    };
+
     if !overwrite {
         copy_response(
             res,
-            crate::util::namespace::copy_no_replace(&req_p, &dest_p, depth == Depth::Infinity),
+            crate::util::namespace::copy_no_replace_with_policy(
+                &req_p,
+                &dest_p,
+                depth == Depth::Infinity,
+                symlink_policy,
+            ),
             false,
         );
         return;
     }
 
-    let result = crate::util::namespace::copy_replace(&req_p, &dest_p, depth == Depth::Infinity);
+    let result = crate::util::namespace::copy_replace_with_policy(
+        &req_p,
+        &dest_p,
+        depth == Depth::Infinity,
+        symlink_policy,
+    );
     if let Err(error) = &result {
         log_msg(config.log, &format!("COPY failed: {error}"));
     }
@@ -2324,6 +2399,149 @@ mod href_tests {
                 assert!(hrefs.iter().any(|href| href.ends_with(&suffix)), "{name}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn propfind_exposes_rfc1123_getlastmodified_and_strong_getetag() {
+        let directory = TestDir::new();
+        fs::write(directory.path().join("doc.txt"), b"webdav validators").unwrap();
+        let service = Service::new(crate::build_router(config(
+            directory.path(),
+            &["-w", "-d", "-e"],
+        )));
+        let get = TestClient::get("http://localhost/doc.txt")
+            .send(&service)
+            .await;
+        assert_eq!(get.status_code, Some(StatusCode::OK));
+        let expected_etag = get.headers()["etag"].to_str().unwrap().to_owned();
+        let expected_last_modified = get.headers()["last-modified"].to_str().unwrap().to_owned();
+
+        for body in [
+            "",
+            r#"<D:propfind xmlns:D="DAV:"><D:prop><D:getetag/><D:getlastmodified/></D:prop></D:propfind>"#,
+        ] {
+            let mut response =
+                RequestBuilder::new("http://localhost/doc.txt", "PROPFIND".parse().unwrap())
+                    .add_header("Depth", "0", true)
+                    .body(body)
+                    .send(&service)
+                    .await;
+            assert_eq!(response.status_code, Some(StatusCode::MULTI_STATUS));
+            let xml = response.take_string().await.unwrap();
+            let mut current = None;
+            let mut found_etag = None;
+            let mut found_modified = None;
+            for event in XmlReader::from_str(&xml) {
+                match event.unwrap() {
+                    XmlREvent::StartElement { name, .. } => current = Some(name.local_name),
+                    XmlREvent::EndElement { .. } => current = None,
+                    XmlREvent::Characters(value) => match current.as_deref() {
+                        Some("getetag") => found_etag = Some(value),
+                        Some("getlastmodified") => found_modified = Some(value),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            assert_eq!(found_etag.as_deref(), Some(expected_etag.as_str()));
+            assert_eq!(
+                found_modified.as_deref(),
+                Some(expected_last_modified.as_str())
+            );
+            assert!(
+                crate::util::http_date::parse_http_date(&expected_last_modified).is_some(),
+                "getlastmodified must parse as an HTTP-date"
+            );
+        }
+
+        let mut propnames =
+            RequestBuilder::new("http://localhost/doc.txt", "PROPFIND".parse().unwrap())
+                .add_header("Depth", "0", true)
+                .body(r#"<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#)
+                .send(&service)
+                .await;
+        assert!(propnames.take_string().await.unwrap().contains("getetag"));
+
+        // Verify the PROPFIND getetag works directly as a strong If-Match precondition.
+        let update = TestClient::put("http://localhost/doc.txt")
+            .add_header("If-Match", &expected_etag, true)
+            .body("updated via webdav etag")
+            .send(&service)
+            .await;
+        assert_eq!(update.status_code, Some(StatusCode::NO_CONTENT));
+    }
+
+    #[tokio::test]
+    async fn copy_collection_enforces_no_follow_and_relocated_sandbox_symlink_policies() {
+        let fixture = TestDir::new();
+        let hosted = fixture.path().join("served");
+        fs::create_dir_all(hosted.join("a/b/source")).unwrap();
+        fs::write(hosted.join("root_inside.txt"), b"inside root").unwrap();
+        fs::write(hosted.join("a/b/source/regular.txt"), b"regular").unwrap();
+        fs::write(fixture.path().join("outside.txt"), b"outside").unwrap();
+
+        let make_link = |target: &Path, link: &Path| -> bool {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                let target: std::path::PathBuf = target.components().collect();
+                std::os::windows::fs::symlink_file(target, link).is_ok()
+            }
+        };
+
+        // ../../root_inside.txt is inside `served` from `a/b/source/rel`,
+        // but escapes `served` if copied verbatim to `/shallow_copy/rel`!
+        if !make_link(
+            Path::new("../../../root_inside.txt"),
+            &hosted.join("a/b/source/rel"),
+        ) {
+            return;
+        }
+
+        let no_follow = Service::new(crate::build_router(config(&hosted, &["-w", "-d", "-s"])));
+        let response = RequestBuilder::new("http://localhost/a/b/source", "COPY".parse().unwrap())
+            .add_header("Destination", "/a/b/copied", true)
+            .send(&no_follow)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::FORBIDDEN));
+        assert!(!hosted.join("a/b/copied").exists());
+
+        let sandbox = Service::new(crate::build_router(config(&hosted, &["-w", "-d", "-r"])));
+        // Copying at the same depth keeps ../../../root_inside.txt inside `served`.
+        let same_depth =
+            RequestBuilder::new("http://localhost/a/b/source", "COPY".parse().unwrap())
+                .add_header("Destination", "/a/b/copied_ok", true)
+                .send(&sandbox)
+                .await;
+        assert_eq!(same_depth.status_code, Some(StatusCode::CREATED));
+        assert_eq!(
+            fs::read(hosted.join("a/b/copied_ok/rel")).unwrap(),
+            b"inside root"
+        );
+
+        // Copying to `/shallow_copy` would make ../../../root_inside.txt escape `served`!
+        let shallow = RequestBuilder::new("http://localhost/a/b/source", "COPY".parse().unwrap())
+            .add_header("Destination", "/shallow_copy", true)
+            .send(&sandbox)
+            .await;
+        assert_eq!(shallow.status_code, Some(StatusCode::FORBIDDEN));
+        assert!(!hosted.join("shallow_copy").exists());
+
+        // A source symlink already pointing outside `served` is also rejected at any depth.
+        fs::remove_file(hosted.join("a/b/source/rel")).unwrap();
+        assert!(make_link(
+            &fixture.path().join("outside.txt"),
+            &hosted.join("a/b/source/escape"),
+        ));
+        let escape = RequestBuilder::new("http://localhost/a/b/source", "COPY".parse().unwrap())
+            .add_header("Destination", "/a/b/escaped_copy", true)
+            .send(&sandbox)
+            .await;
+        assert_eq!(escape.status_code, Some(StatusCode::FORBIDDEN));
+        assert!(!hosted.join("a/b/escaped_copy").exists());
     }
 }
 

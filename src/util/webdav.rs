@@ -38,6 +38,7 @@ pub const WEBDAV_ALLPROP_PROPERTIES_NON_WINDOWS: &[&[XmlName<'_>]] = &[&[
     xml_name!(WEBDAV_XML_NAMESPACE_DAV, "creationdate"),
     xml_name!(WEBDAV_XML_NAMESPACE_DAV, "getcontentlength"),
     xml_name!(WEBDAV_XML_NAMESPACE_DAV, "getcontenttype"),
+    xml_name!(WEBDAV_XML_NAMESPACE_DAV, "getetag"),
     xml_name!(WEBDAV_XML_NAMESPACE_DAV, "getlastmodified"),
     xml_name!(WEBDAV_XML_NAMESPACE_DAV, "resourcetype"),
 ]];
@@ -119,8 +120,27 @@ pub fn client_microsoft(user_agent: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+/// Symlink handling policy for recursive collection copies.
+#[derive(Debug, Copy, Clone)]
+pub enum SymlinkCopyPolicy<'a> {
+    AllowAll,
+    DenyAll,
+    Sandbox(&'a Path),
+}
+
 /// Copy a directory recursively from `from` to `to`.
 pub fn copy_dir(from: &Path, to: &Path) -> IoResult<Vec<(IoError, String)>> {
+    copy_dir_with_policy(from, to, to, SymlinkCopyPolicy::AllowAll)
+}
+
+/// Copy a directory recursively from `from` to `to`, validating symlinks against
+/// `policy` as resolved from their final `published_to` location.
+pub fn copy_dir_with_policy(
+    from: &Path,
+    to: &Path,
+    published_to: &Path,
+    policy: SymlinkCopyPolicy<'_>,
+) -> IoResult<Vec<(IoError, String)>> {
     // Disallow copying a directory into itself
     let source = from.canonicalize()?;
     let target = to
@@ -138,7 +158,13 @@ pub fn copy_dir(from: &Path, to: &Path) -> IoResult<Vec<(IoError, String)>> {
     }
     fs::create_dir(to)?;
 
+    let canonical_sandbox = match policy {
+        SymlinkCopyPolicy::Sandbox(root) => Some(root.canonicalize()?),
+        SymlinkCopyPolicy::AllowAll | SymlinkCopyPolicy::DenyAll => None,
+    };
+
     let mut errors = Vec::new();
+    let mut copied_symlinks = Vec::new();
     for entry in walk_dir(from)
         .min_depth(1)
         .into_iter()
@@ -173,6 +199,33 @@ pub fn copy_dir(from: &Path, to: &Path) -> IoResult<Vec<(IoError, String)>> {
         let target_path = to.join(relative_path);
 
         if source_metadata.file_type().is_symlink() {
+            match policy {
+                SymlinkCopyPolicy::DenyAll => {
+                    errors.push((
+                        IoError::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "copying symbolic links is disabled",
+                        ),
+                        relative_path.to_string_lossy().into_owned(),
+                    ));
+                    continue;
+                }
+                SymlinkCopyPolicy::Sandbox(_) => {
+                    let sandbox = canonical_sandbox.as_deref().unwrap();
+                    if !super::path::is_descendant_of(entry.path(), sandbox) {
+                        errors.push((
+                            IoError::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "symbolic link target escapes hosted directory",
+                            ),
+                            relative_path.to_string_lossy().into_owned(),
+                        ));
+                        continue;
+                    }
+                    copied_symlinks.push(relative_path.to_path_buf());
+                }
+                SymlinkCopyPolicy::AllowAll => {}
+            }
             if let Err(error) = copy_symlink(entry.path(), &target_path) {
                 errors.push((error, relative_path.to_string_lossy().into_owned()));
             }
@@ -194,7 +247,110 @@ pub fn copy_dir(from: &Path, to: &Path) -> IoResult<Vec<(IoError, String)>> {
         }
     }
 
+    if let Some(sandbox) = canonical_sandbox.as_deref()
+        && !copied_symlinks.is_empty()
+    {
+        let dest_root = published_to
+            .parent()
+            .ok_or_else(|| IoError::other("destination has no parent"))?
+            .canonicalize()?
+            .join(
+                published_to
+                    .file_name()
+                    .ok_or_else(|| IoError::other("destination has no name"))?,
+            );
+        for rel in copied_symlinks {
+            match resolve_staged_symlink_in_sandbox(to, &dest_root, sandbox, &rel) {
+                Ok(true) => {}
+                Ok(false) => {
+                    errors.push((
+                        IoError::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "copied symbolic link target escapes hosted directory",
+                        ),
+                        rel.to_string_lossy().into_owned(),
+                    ));
+                }
+                Err(error) => {
+                    errors.push((error, rel.to_string_lossy().into_owned()));
+                }
+            }
+        }
+    }
+
     Ok(errors)
+}
+
+fn resolve_staged_symlink_in_sandbox(
+    staging_root: &Path,
+    dest_root: &Path,
+    canonical_sandbox: &Path,
+    relative_link: &Path,
+) -> IoResult<bool> {
+    let mut current = dest_root.to_path_buf();
+    let mut remaining: std::collections::VecDeque<_> = relative_link
+        .components()
+        .map(|component| component.as_os_str().to_owned())
+        .collect();
+    let mut links_left = super::MAX_SYMLINKS;
+    while let Some(part) = remaining.pop_front() {
+        match Path::new(&part).components().next() {
+            Some(std::path::Component::Prefix(_)) => current = std::path::PathBuf::from(part),
+            Some(std::path::Component::RootDir) => {
+                current.push(std::path::MAIN_SEPARATOR_STR);
+            }
+            Some(std::path::Component::CurDir) | None => {}
+            Some(std::path::Component::ParentDir) => {
+                current.pop();
+            }
+            Some(std::path::Component::Normal(_)) => {
+                current.push(part);
+                let inspect = match current.strip_prefix(dest_root) {
+                    Ok(sub) => staging_root.join(sub),
+                    Err(_) => current.clone(),
+                };
+                let metadata = match fs::symlink_metadata(&inspect) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if metadata.file_type().is_symlink() {
+                    if links_left == 0 {
+                        return Ok(false);
+                    }
+                    links_left -= 1;
+                    let target = fs::read_link(&inspect)?;
+                    #[cfg(windows)]
+                    let target = if target.is_absolute()
+                        && !target.to_string_lossy().starts_with(r"\\?\")
+                        && let Ok(canon_parent) = target
+                            .parent()
+                            .ok_or_else(|| IoError::other("no parent"))
+                            .and_then(fs::canonicalize)
+                        && let Some(name) = target.file_name()
+                    {
+                        canon_parent.join(name)
+                    } else {
+                        target
+                    };
+                    current.pop();
+                    for component in target.components().rev() {
+                        remaining.push_front(component.as_os_str().to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if current.strip_prefix(dest_root).is_ok() {
+        Ok(super::path::is_nonexistent_descendant_of(
+            &current,
+            canonical_sandbox,
+        ))
+    } else {
+        Ok(super::path::is_descendant_of(&current, canonical_sandbox))
+    }
 }
 
 #[cfg(unix)]

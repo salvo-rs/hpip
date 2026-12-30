@@ -362,14 +362,7 @@ pub(super) async fn serve_archive(
     }
 
     let remote = req.remote_addr().to_string();
-
-    // Build attachment filename
-    let mut attachment = url_path_raw.trim_matches('/').to_owned();
-    if attachment.is_empty() {
-        attachment = "all".to_string();
-    }
-    attachment.push('.');
-    attachment.push_str(archive_type.suffix());
+    let disposition = archive_content_disposition(&url_path_raw, archive_type);
 
     log_msg(
         config.log,
@@ -393,9 +386,7 @@ pub(super) async fn serve_archive(
         .insert(salvo::http::header::CONTENT_TYPE, media.parse().unwrap());
     res.headers_mut().insert(
         salvo::http::header::CONTENT_DISPOSITION,
-        format!("attachment; filename=\"{}\"", attachment)
-            .parse()
-            .unwrap(),
+        disposition.parse().unwrap(),
     );
     res.headers_mut()
         .insert(salvo::http::header::SERVER, USER_AGENT.parse().unwrap());
@@ -419,14 +410,14 @@ pub(super) async fn serve_archive(
     };
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut writer = ArchiveWriter {
+        let mut writer = ArchiveWriter::new(
             sender,
             runtime,
-            started: Instant::now(),
-            stall_timeout: Duration::from_secs(30),
-            total_timeout: Duration::from_secs(15 * 60),
-            authority: SourceAuthority::Request(Box::new(authority)),
-        };
+            Instant::now(),
+            Duration::from_secs(30),
+            Duration::from_secs(15 * 60),
+            SourceAuthority::Request(Box::new(authority)),
+        );
         let result = match archive_type {
             ArchiveType::Tar => write_tar_body(&req_p, &mut writer),
             ArchiveType::Zip => write_zip_body(&req_p, allow_encoding, &mut writer),
@@ -437,8 +428,70 @@ pub(super) async fn serve_archive(
     });
 }
 
+const ARCHIVE_BUFFER_SIZE: usize = 64 * 1024;
+
+const RFC5987_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'!')
+    .remove(b'#')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'+')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'^')
+    .remove(b'_')
+    .remove(b'`')
+    .remove(b'|')
+    .remove(b'~');
+
+fn archive_content_disposition(url_path: &str, archive_type: ArchiveType) -> String {
+    let decoded = decoded_url_path(url_path).unwrap_or_default();
+    let base = decoded
+        .rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or("all");
+    let full_name = format!("{base}.{}", archive_type.suffix());
+
+    let mut fallback = String::with_capacity(full_name.len());
+    let mut needs_extended = false;
+    for ch in full_name.chars() {
+        match ch {
+            '"' => {
+                fallback.push_str("\\\"");
+                needs_extended = true;
+            }
+            '\\' => {
+                fallback.push_str("\\\\");
+                needs_extended = true;
+            }
+            '/' => {
+                fallback.push('_');
+                needs_extended = true;
+            }
+            c if c.is_ascii() && !c.is_ascii_control() => {
+                if matches!(c, ';' | '%') {
+                    needs_extended = true;
+                }
+                fallback.push(c);
+            }
+            _ => {
+                fallback.push('_');
+                needs_extended = true;
+            }
+        }
+    }
+
+    if needs_extended {
+        let encoded = percent_encoding::utf8_percent_encode(&full_name, RFC5987_ENCODE_SET);
+        format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+    } else {
+        format!("attachment; filename=\"{fallback}\"")
+    }
+}
+
 /// Bridge synchronous archive writers to a backpressured response channel.
-/// A failed send stops traversal when the client disconnects.
+/// Coalesces small header and entry writes into 64 KiB chunks before crossing
+/// into the async runtime, while stopping traversal if the client disconnects.
 struct ArchiveWriter {
     sender: salvo::http::body::BodySender,
     runtime: tokio::runtime::Handle,
@@ -446,6 +499,7 @@ struct ArchiveWriter {
     stall_timeout: Duration,
     total_timeout: Duration,
     authority: SourceAuthority,
+    buffer: Vec<u8>,
 }
 
 enum SourceAuthority {
@@ -557,6 +611,13 @@ impl ArchiveAuthority {
                 ));
             }
         }
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() && self.config.is_symlink_denied(true, path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "archive member symlink denied",
+            ));
+        }
         open_archive_member(path)
     }
 }
@@ -622,6 +683,51 @@ impl ArchiveOutput for ArchiveWriter {
 }
 
 impl ArchiveWriter {
+    fn new(
+        sender: salvo::http::body::BodySender,
+        runtime: tokio::runtime::Handle,
+        started: Instant,
+        stall_timeout: Duration,
+        total_timeout: Duration,
+        authority: SourceAuthority,
+    ) -> Self {
+        Self {
+            sender,
+            runtime,
+            started,
+            stall_timeout,
+            total_timeout,
+            authority,
+            buffer: Vec::with_capacity(ARCHIVE_BUFFER_SIZE),
+        }
+    }
+
+    fn check_ready(&self) -> IoResult<Duration> {
+        let remaining = self.total_timeout.saturating_sub(self.started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "archive output deadline exceeded",
+            ));
+        }
+        if self.sender.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "archive receiver closed",
+            ));
+        }
+        Ok(self.stall_timeout.min(remaining))
+    }
+
+    fn send_chunk(&mut self, chunk: Vec<u8>) -> IoResult<()> {
+        let timeout = self.check_ready()?;
+        self.runtime.block_on(async {
+            tokio::time::timeout(timeout, self.sender.send_data(chunk))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "archive output stalled"))?
+        })
+    }
+
     fn member_until(&self, path: &Path, deadline: tokio::time::Instant) -> IoResult<ArchiveMember> {
         self.runtime.block_on(async {
             let wait = crate::util::write_conditions::MUTATION_LOCK.lock();
@@ -675,25 +781,26 @@ impl Write for ArchiveWriter {
         if bytes.is_empty() {
             return Ok(0);
         }
-        let count = bytes.len().min(64 * 1024);
-        let remaining = self.total_timeout.saturating_sub(self.started.elapsed());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "archive output deadline exceeded",
-            ));
+        self.check_ready()?;
+        if self.buffer.is_empty() && bytes.len() >= ARCHIVE_BUFFER_SIZE {
+            self.send_chunk(bytes[..ARCHIVE_BUFFER_SIZE].to_vec())?;
+            return Ok(ARCHIVE_BUFFER_SIZE);
         }
-        let timeout = self.stall_timeout.min(remaining);
-        self.runtime.block_on(async {
-            tokio::time::timeout(timeout, self.sender.send_data(bytes[..count].to_vec()))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "archive output stalled"))?
-        })?;
+        let space = ARCHIVE_BUFFER_SIZE - self.buffer.len();
+        let count = bytes.len().min(space);
+        self.buffer.extend_from_slice(&bytes[..count]);
+        if self.buffer.len() == ARCHIVE_BUFFER_SIZE {
+            self.flush()?;
+        }
         Ok(count)
     }
 
     fn flush(&mut self) -> IoResult<()> {
-        Ok(())
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.buffer, Vec::with_capacity(ARCHIVE_BUFFER_SIZE));
+        self.send_chunk(chunk)
     }
 }
 
@@ -754,7 +861,9 @@ fn write_tar_body<W: ArchiveOutput>(path: &Path, output: W) -> IoResult<W> {
         append_tar_member(&mut tar, relative_path, member)?;
     }
 
-    tar.into_inner()
+    let mut output = tar.into_inner()?;
+    output.flush()?;
+    Ok(output)
 }
 
 fn append_tar_member<W: Write>(
@@ -918,8 +1027,9 @@ fn write_zip_body<W: ArchiveOutput>(path: &Path, allow_encoding: bool, output: W
         }
     }
 
-    let stream_writer = zip.finish()?;
-    Ok(stream_writer.into_inner())
+    let mut output = zip.finish()?.into_inner();
+    output.flush()?;
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -934,18 +1044,18 @@ mod streaming_tests {
         std::fs::write(&path, b"fixture").unwrap();
         let guard = crate::util::write_conditions::MUTATION_LOCK.lock().await;
         let mut response = Response::new();
-        let writer = ArchiveWriter {
-            sender: response.channel(),
-            runtime: tokio::runtime::Handle::current(),
-            started: Instant::now(),
-            stall_timeout: if disconnect {
+        let writer = ArchiveWriter::new(
+            response.channel(),
+            tokio::runtime::Handle::current(),
+            Instant::now(),
+            if disconnect {
                 Duration::from_secs(2)
             } else {
                 Duration::from_millis(10)
             },
-            total_timeout: Duration::from_secs(10),
-            authority: SourceAuthority::Unchecked,
-        };
+            Duration::from_secs(10),
+            SourceAuthority::Unchecked,
+        );
         let (entered, ready) = std::sync::mpsc::channel();
         // Anchor expiry in the caller so delayed worker scheduling cannot give
         // this test a fresh stall interval after the namespace was released.
@@ -1170,14 +1280,14 @@ mod streaming_tests {
             let permit = config.reserve_archive_job().unwrap();
             let guard = crate::util::write_conditions::MUTATION_LOCK.lock().await;
             let mut response = Response::new();
-            let writer = ArchiveWriter {
-                sender: response.channel(),
-                runtime: tokio::runtime::Handle::current(),
-                started: Instant::now(),
-                stall_timeout: Duration::from_millis(100),
-                total_timeout: Duration::from_secs(2),
-                authority: SourceAuthority::Unchecked,
-            };
+            let writer = ArchiveWriter::new(
+                response.channel(),
+                tokio::runtime::Handle::current(),
+                Instant::now(),
+                Duration::from_millis(100),
+                Duration::from_secs(2),
+                SourceAuthority::Unchecked,
+            );
             let path = path.clone();
             let job = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -1240,18 +1350,18 @@ mod streaming_tests {
         .unwrap();
         for zip in [false, true] {
             let mut response = Response::new();
-            let writer = ArchiveWriter {
-                sender: response.channel(),
-                runtime: tokio::runtime::Handle::current(),
-                started: Instant::now(),
-                stall_timeout: Duration::from_secs(5),
-                total_timeout: Duration::from_secs(10),
-                authority: SourceAuthority::Request(Box::new(authority(
+            let writer = ArchiveWriter::new(
+                response.channel(),
+                tokio::runtime::Handle::current(),
+                Instant::now(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                SourceAuthority::Request(Box::new(authority(
                     fixture.path(),
                     "/",
                     crate::test_support::config(fixture.path(), &[]),
                 ))),
-            };
+            );
             let path = fixture.path().to_path_buf();
             let job = tokio::task::spawn_blocking(move || {
                 if zip {
@@ -1378,14 +1488,14 @@ mod streaming_tests {
         let sender = response.channel();
         let runtime = tokio::runtime::Handle::current();
         let job = tokio::task::spawn_blocking(move || {
-            let mut writer = ArchiveWriter {
+            let mut writer = ArchiveWriter::new(
                 sender,
                 runtime,
-                started: Instant::now(),
-                stall_timeout: Duration::from_millis(20),
-                total_timeout: Duration::from_secs(1),
-                authority: SourceAuthority::Unchecked,
-            };
+                Instant::now(),
+                Duration::from_millis(20),
+                Duration::from_secs(1),
+                SourceAuthority::Unchecked,
+            );
             writer.write_all(&vec![17; 1024 * 1024]).unwrap_err().kind()
         });
         assert_eq!(
@@ -1398,18 +1508,58 @@ mod streaming_tests {
         drop(response);
 
         let mut response = Response::new();
-        let mut writer = ArchiveWriter {
-            sender: response.channel(),
-            runtime: tokio::runtime::Handle::current(),
-            started: Instant::now() - Duration::from_secs(2),
-            stall_timeout: Duration::from_secs(1),
-            total_timeout: Duration::from_secs(1),
-            authority: SourceAuthority::Unchecked,
-        };
+        let mut writer = ArchiveWriter::new(
+            response.channel(),
+            tokio::runtime::Handle::current(),
+            Instant::now() - Duration::from_secs(2),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            SourceAuthority::Unchecked,
+        );
         assert_eq!(
             writer.write(b"expired").unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[tokio::test]
+    async fn archive_writer_coalesces_small_writes_until_64kib_or_flush() {
+        use std::pin::Pin;
+
+        use salvo::hyper::body::Body;
+
+        let mut response = Response::new();
+        let sender = response.channel();
+        let runtime = tokio::runtime::Handle::current();
+        let producer = tokio::task::spawn_blocking(move || {
+            let mut writer = ArchiveWriter::new(
+                sender,
+                runtime,
+                Instant::now(),
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                SourceAuthority::Unchecked,
+            );
+            for _ in 0..100 {
+                writer.write_all(&[b'h'; 512]).unwrap();
+            }
+            // 50 KiB < 64 KiB: still buffered until flush or 64 KiB boundary.
+            assert_eq!(writer.buffer.len(), 50 * 1024);
+            writer.flush().unwrap();
+            assert!(writer.buffer.is_empty());
+        });
+        producer.await.unwrap();
+        let mut frames = 0;
+        let mut total = 0;
+        while let Some(frame) =
+            std::future::poll_fn(|cx| Pin::new(&mut response.body).poll_frame(cx)).await
+        {
+            let bytes = frame.unwrap().into_data().unwrap();
+            frames += 1;
+            total += bytes.len();
+        }
+        assert_eq!(frames, 1);
+        assert_eq!(total, 50 * 1024);
     }
 
     #[tokio::test]
@@ -1450,5 +1600,127 @@ mod streaming_tests {
             }
             assert_eq!(contents, data);
         }
+    }
+
+    #[tokio::test]
+    async fn content_disposition_uses_sanitized_leaf_basename_and_rfc5987_encoding() {
+        assert_eq!(
+            archive_content_disposition("/", ArchiveType::Tar),
+            "attachment; filename=\"all.tar\""
+        );
+        assert_eq!(
+            archive_content_disposition("/parent/child%20dir/", ArchiveType::Zip),
+            "attachment; filename=\"child dir.zip\""
+        );
+        assert_eq!(
+            archive_content_disposition("/parent/a%22b/", ArchiveType::Tar),
+            "attachment; filename=\"a\\\"b.tar\"; filename*=UTF-8''a%22b.tar"
+        );
+        assert_eq!(
+            archive_content_disposition("/parent/%E4%B8%AD%E6%96%87/", ArchiveType::Zip),
+            "attachment; filename=\"__.zip\"; filename*=UTF-8''%E4%B8%AD%E6%96%87.zip"
+        );
+        assert_eq!(
+            archive_content_disposition("/parent/bell%07name/", ArchiveType::Tar),
+            "attachment; filename=\"bell_name.tar\"; filename*=UTF-8''bell%07name.tar"
+        );
+
+        let dir = crate::test_support::TestDir::new();
+        std::fs::create_dir_all(dir.path().join("nested/中文 folder")).unwrap();
+        std::fs::write(dir.path().join("nested/中文 folder/file.txt"), b"ok").unwrap();
+        let service = Service::new(crate::build_router(crate::test_support::config(
+            dir.path(),
+            &["-A"],
+        )));
+        let response = TestClient::get("http://localhost/nested/%E4%B8%AD%E6%96%87%20folder/")
+            .add_header("Accept", "application/x-tar", true)
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        assert_eq!(
+            response.headers()["content-disposition"],
+            "attachment; filename=\"__ folder.tar\"; filename*=UTF-8''%E4%B8%AD%E6%96%87%20folder.tar"
+        );
+    }
+
+    fn try_create_file_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            let target: std::path::PathBuf = target.components().collect();
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_leaf_symlinks_obey_no_follow_and_sandbox_policies() {
+        let fixture = crate::test_support::TestDir::new();
+        let hosted = fixture.path().join("served");
+        std::fs::create_dir_all(hosted.join("bundle")).unwrap();
+        std::fs::write(hosted.join("inside.txt"), b"inside").unwrap();
+        std::fs::write(hosted.join("bundle/regular.txt"), b"regular").unwrap();
+        std::fs::write(fixture.path().join("outside.txt"), b"outside").unwrap();
+
+        if !try_create_file_symlink(
+            Path::new("../../outside.txt"),
+            &hosted.join("bundle/escape"),
+        ) {
+            return;
+        }
+
+        // Under -s (--no-follow-symlinks) and -r (--sandbox-symlinks), escaping leaf symlinks
+        // must be denied rather than leaking their target path into TAR or ZIP archives.
+        for flags in [&["-A", "-s"][..], &["-A", "-r"][..]] {
+            let cfg = crate::test_support::config(&hosted, flags);
+            let auth = authority(&hosted.join("bundle"), "/bundle/", cfg.clone());
+            assert_eq!(
+                auth.member(&hosted.join("bundle/escape"))
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::PermissionDenied,
+                "{flags:?}"
+            );
+            let service = Service::new(crate::build_router(cfg));
+            for accept in ["application/x-tar", "application/zip"] {
+                let mut response = TestClient::get("http://localhost/bundle/")
+                    .add_header("Accept", accept, true)
+                    .send(&service)
+                    .await;
+                assert!(
+                    response.take_bytes(None).await.is_err(),
+                    "escaping symlink must abort {accept} under {flags:?}"
+                );
+            }
+        }
+
+        // An in-sandbox leaf symlink is permitted under -r but still denied under -s.
+        std::fs::remove_file(hosted.join("bundle/escape")).unwrap();
+        assert!(try_create_file_symlink(
+            Path::new("../inside.txt"),
+            &hosted.join("bundle/in_box"),
+        ));
+        let sandbox_cfg = crate::test_support::config(&hosted, &["-A", "-r"]);
+        let sandbox_auth = authority(&hosted.join("bundle"), "/bundle/", sandbox_cfg.clone());
+        assert!(matches!(
+            sandbox_auth
+                .member(&hosted.join("bundle/in_box"))
+                .unwrap()
+                .kind,
+            MemberKind::Symlink(_)
+        ));
+        let no_follow_cfg = crate::test_support::config(&hosted, &["-A", "-s"]);
+        let no_follow_auth = authority(&hosted.join("bundle"), "/bundle/", no_follow_cfg);
+        assert_eq!(
+            no_follow_auth
+                .member(&hosted.join("bundle/in_box"))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }

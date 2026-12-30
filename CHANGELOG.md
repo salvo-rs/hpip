@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.4
+
+- Update `salvo` to `2.0.0-rc.4` for both the server and tests.
+- Preserve negotiated media types, isolate upload batches, and shorten directory listing locks. (#159)
+- Keep query parameters on index redirects and clarify compression options. (#160)
+- Update `windows-sys` to 0.101 and `zip` to 9.10.0. (#157, #158)
+
+Previous release: [0.2.3](https://github.com/salvo-rs/hpip/releases/tag/v0.2.3).
+
 ## 0.2.3
 
 ### Dependencies and HTTP behavior

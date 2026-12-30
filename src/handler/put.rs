@@ -10,7 +10,9 @@ use tokio::io::AsyncWriteExt;
 use crate::config::AppConfig;
 #[cfg(test)]
 use crate::util::write_conditions::MUTATION_LOCK;
-use crate::util::write_conditions::{WriteConditions, mutation_transaction};
+use crate::util::write_conditions::{
+    MutationAborted, MutationGuard, WriteConditions, mutation_transaction,
+};
 use crate::util::*;
 
 #[derive(Debug)]
@@ -73,6 +75,12 @@ impl UploadAuthority {
             return Err(UploadError::Rejected(Box::new(response)));
         }
         Ok(path)
+    }
+}
+
+impl From<MutationAborted> for UploadError {
+    fn from(_: MutationAborted) -> Self {
+        Self::Io(std::io::Error::other("upload transaction aborted"))
     }
 }
 
@@ -223,8 +231,13 @@ pub async fn handle_put(req: &mut Request, depot: &mut Depot, res: &mut Response
         config: config.clone(),
     };
     let prepare_conditions = conditions.clone();
-    let preparation = upload_transaction(&config, move || {
-        let prepare_path = authority.current_path()?;
+    let preparation = upload_transaction(&config, move |guard| {
+        let prepare_path = loop {
+            let prepare_path = authority.current_path()?;
+            if !guard.wait_if_deleting(&[&prepare_path])? {
+                break prepare_path;
+            }
+        };
         if !prepare_conditions.allows_path(&prepare_path)? {
             return Err(UploadError::PreconditionFailed);
         }
@@ -505,11 +518,16 @@ async fn write_prepared_file(
     file.sync_all().await?;
     let file = file.into_std().await;
     let conditions = conditions.clone();
-    upload_transaction(config, move || {
-        let destination = match target {
-            UploadTarget::Request(authority) => authority.current_path()?,
-            #[cfg(test)]
-            UploadTarget::Filesystem(destination) => destination,
+    upload_transaction(config, move |guard| {
+        let destination = loop {
+            let destination = match &target {
+                UploadTarget::Request(authority) => authority.current_path()?,
+                #[cfg(test)]
+                UploadTarget::Filesystem(destination) => destination.clone(),
+            };
+            if !guard.wait_if_deleting(&[&destination])? {
+                break destination;
+            }
         };
         let metadata = match path_metadata_and_etag(&destination) {
             Ok(snapshot) => Some(snapshot),
@@ -541,9 +559,9 @@ async fn write_prepared_file(
 /// for the namespace. Started filesystem work owns its lock until completion.
 async fn upload_transaction<R: Send + 'static>(
     config: &Arc<AppConfig>,
-    work: impl FnOnce() -> Result<R, UploadError> + Send + 'static,
+    work: impl FnOnce(&mut MutationGuard<'_>) -> Result<R, UploadError> + Send + 'static,
 ) -> Result<R, UploadError> {
-    mutation_transaction(config, move |_guard| work())
+    mutation_transaction(config, move |mut guard| work(&mut guard))
         .await
         .ok_or_else(|| {
             UploadError::Io(std::io::Error::other(
@@ -674,7 +692,7 @@ mod publication_lifetime_tests {
         let request_config = config.clone();
         let destination = path.clone();
         let request = tokio::spawn(async move {
-            upload_transaction(&request_config, move || {
+            upload_transaction(&request_config, move |_guard| {
                 entered.send(()).unwrap();
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();
                 drop(file);
@@ -725,7 +743,7 @@ mod publication_lifetime_tests {
         let request_config = config.clone();
         let destination = path.clone();
         let request = tokio::spawn(async move {
-            upload_transaction(&request_config, move || {
+            upload_transaction(&request_config, move |_guard| {
                 drop(file);
                 pending.commit(&destination, false)?;
                 Ok(())
@@ -770,7 +788,7 @@ mod publication_lifetime_tests {
                 .unwrap();
             let (pending, file) = staged(&path).await;
             let destination = path.clone();
-            let result = upload_transaction(&config, move || {
+            let result = upload_transaction(&config, move |_guard| {
                 drop(file);
                 pending.commit(&destination, false)?;
                 Ok(())
