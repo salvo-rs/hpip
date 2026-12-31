@@ -5,8 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use salvo::prelude::*;
 
 use crate::config::AppConfig;
-#[cfg(test)]
-use crate::util::write_conditions::MUTATION_LOCK;
 use crate::util::write_conditions::{
     MutationGuard, WriteConditions, entry_is_case_insensitive, expand_path_keys,
     lock_mutation_blocking, mutation_transaction, paths_are_case_insensitive,
@@ -106,6 +104,7 @@ fn commit_delete_with_remover(
             Ok(true) => continue,
             Ok(false) => break (segments, path, symlink),
             Err(_) => {
+                config.metrics.record_service_unavailable();
                 response.status_code(StatusCode::SERVICE_UNAVAILABLE);
                 return Ok(response);
             }
@@ -143,7 +142,7 @@ fn commit_delete_with_remover(
                 // name; release the namespace lock before unlinking its tree.
                 drop(guard);
                 if let Err(error) = remove_dir(&trash) {
-                    let restore_guard = lock_mutation_blocking();
+                    let restore_guard = lock_mutation_blocking(config);
                     let restore_result = if std::fs::symlink_metadata(&trash).is_ok() {
                         crate::util::namespace::rename_no_replace(&trash, &path)
                     } else {
@@ -263,6 +262,7 @@ pub async fn handle_delete(req: &mut Request, depot: &mut Depot, res: &mut Respo
     })
     .await
     else {
+        config.metrics.record_service_unavailable();
         res.status_code(StatusCode::SERVICE_UNAVAILABLE);
         return;
     };
@@ -339,7 +339,7 @@ mod commit_tests {
             std::fs::create_dir(&prepared).unwrap();
             std::fs::write(prepared.join("private"), b"collection member").unwrap();
             {
-                let _guard = MUTATION_LOCK.blocking_lock();
+                let _guard = config.mutation_lock.blocking_lock();
                 crate::util::namespace::rename_no_replace(&active, &fixture.path().join("retired"))
                     .unwrap();
                 crate::util::namespace::rename_no_replace(&prepared, &active).unwrap();
@@ -392,9 +392,9 @@ mod commit_tests {
                 assert!(!target.exists());
                 assert_eq!(trash.parent(), Some(config.hosted_directory.1.as_path()));
                 assert!(is_internal_name(trash.file_name().unwrap()));
-                // Reacquiring MUTATION_LOCK on the same thread proves `guard` was
+                // Reacquiring `mutation_lock` on the same thread proves `guard` was
                 // already dropped before the recursive directory removal runs.
-                let _reacquired = MUTATION_LOCK.blocking_lock();
+                let _reacquired = config.mutation_lock.blocking_lock();
                 std::fs::remove_dir_all(trash)
             },
         )
@@ -572,7 +572,8 @@ mod commit_tests {
                     salvo::http::Method::DELETE,
                 )
                 .build();
-                let guard = tokio::runtime::Handle::current().block_on(MUTATION_LOCK.lock());
+                let guard = tokio::runtime::Handle::current()
+                    .block_on(delete_cfg.mutation_lock.clone().lock_owned());
                 commit_delete_with_remover(
                     &snapshot,
                     &delete_cfg,
@@ -682,7 +683,8 @@ mod commit_tests {
                 let snapshot =
                     RequestBuilder::new("http://localhost/Tree", salvo::http::Method::DELETE)
                         .build();
-                let guard = tokio::runtime::Handle::current().block_on(MUTATION_LOCK.lock());
+                let guard = tokio::runtime::Handle::current()
+                    .block_on(delete_cfg.mutation_lock.clone().lock_owned());
                 commit_delete_with_remover(
                     &snapshot,
                     &delete_cfg,

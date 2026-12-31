@@ -377,6 +377,7 @@ pub(super) async fn serve_archive(
     let allow_encoding = config.encoded_temp_dir.is_some();
 
     let Some(permit) = config.reserve_archive_job() else {
+        config.metrics.record_service_unavailable();
         res.status_code(StatusCode::SERVICE_UNAVAILABLE);
         return;
     };
@@ -505,7 +506,7 @@ struct ArchiveWriter {
 enum SourceAuthority {
     Request(Box<ArchiveAuthority>),
     #[cfg(test)]
-    Unchecked,
+    Unchecked(Arc<tokio::sync::Mutex<()>>),
 }
 
 struct ArchiveAuthority {
@@ -728,9 +729,17 @@ impl ArchiveWriter {
         })
     }
 
+    fn mutation_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        match &self.authority {
+            SourceAuthority::Request(authority) => &authority.config.mutation_lock,
+            #[cfg(test)]
+            SourceAuthority::Unchecked(lock) => lock,
+        }
+    }
+
     fn member_until(&self, path: &Path, deadline: tokio::time::Instant) -> IoResult<ArchiveMember> {
         self.runtime.block_on(async {
-            let wait = crate::util::write_conditions::MUTATION_LOCK.lock();
+            let wait = self.mutation_lock().lock();
             tokio::pin!(wait);
             let guard = loop {
                 if self.sender.is_closed() {
@@ -768,7 +777,7 @@ impl ArchiveWriter {
             let member = match &self.authority {
                 SourceAuthority::Request(authority) => authority.member(path),
                 #[cfg(test)]
-                SourceAuthority::Unchecked => open_archive_member(path),
+                SourceAuthority::Unchecked(_) => open_archive_member(path),
             };
             drop(guard);
             member
@@ -1042,7 +1051,8 @@ mod streaming_tests {
         let fixture = crate::test_support::TestDir::new();
         let path = fixture.path().join("file");
         std::fs::write(&path, b"fixture").unwrap();
-        let guard = crate::util::write_conditions::MUTATION_LOCK.lock().await;
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.lock().await;
         let mut response = Response::new();
         let writer = ArchiveWriter::new(
             response.channel(),
@@ -1054,7 +1064,7 @@ mod streaming_tests {
                 Duration::from_millis(10)
             },
             Duration::from_secs(10),
-            SourceAuthority::Unchecked,
+            SourceAuthority::Unchecked(lock.clone()),
         );
         let (entered, ready) = std::sync::mpsc::channel();
         // Anchor expiry in the caller so delayed worker scheduling cannot give
@@ -1118,7 +1128,7 @@ mod streaming_tests {
             crate::test_support::config(fixture.path(), &[]),
         );
         let member = {
-            let _guard = crate::util::write_conditions::MUTATION_LOCK.blocking_lock();
+            let _guard = authority.config.mutation_lock.blocking_lock();
             let member = authority.member(&path).unwrap();
             crate::util::namespace::rename_no_replace(&path, &fixture.path().join("retired"))
                 .unwrap();
@@ -1210,7 +1220,7 @@ mod streaming_tests {
         }
         impl ArchiveOutput for ReboundOutput {
             fn member(&self, path: &Path) -> IoResult<ArchiveMember> {
-                let _guard = crate::util::write_conditions::MUTATION_LOCK.blocking_lock();
+                let _guard = self.authority.config.mutation_lock.blocking_lock();
                 let calls = self.calls.get();
                 self.calls.set(calls + 1);
                 // The initial root inspection has passed. Publish using the same
@@ -1278,7 +1288,7 @@ mod streaming_tests {
         for disconnect in [false, true] {
             let config = crate::test_support::config(fixture.path(), &[]);
             let permit = config.reserve_archive_job().unwrap();
-            let guard = crate::util::write_conditions::MUTATION_LOCK.lock().await;
+            let guard = config.mutation_lock.lock().await;
             let mut response = Response::new();
             let writer = ArchiveWriter::new(
                 response.channel(),
@@ -1286,7 +1296,7 @@ mod streaming_tests {
                 Instant::now(),
                 Duration::from_millis(100),
                 Duration::from_secs(2),
-                SourceAuthority::Unchecked,
+                SourceAuthority::Unchecked(config.mutation_lock.clone()),
             );
             let path = path.clone();
             let job = tokio::task::spawn_blocking(move || {
@@ -1325,7 +1335,7 @@ mod streaming_tests {
             fn write(&mut self, bytes: &[u8]) -> IoResult<usize> {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 loop {
-                    if let Ok(guard) = crate::util::write_conditions::MUTATION_LOCK.try_lock() {
+                    if let Ok(guard) = self.0.mutation_lock().try_lock() {
                         drop(guard);
                         break;
                     }
@@ -1494,7 +1504,7 @@ mod streaming_tests {
                 Instant::now(),
                 Duration::from_millis(20),
                 Duration::from_secs(1),
-                SourceAuthority::Unchecked,
+                SourceAuthority::Unchecked(Arc::new(tokio::sync::Mutex::new(()))),
             );
             writer.write_all(&vec![17; 1024 * 1024]).unwrap_err().kind()
         });
@@ -1514,7 +1524,7 @@ mod streaming_tests {
             Instant::now() - Duration::from_secs(2),
             Duration::from_secs(1),
             Duration::from_secs(1),
-            SourceAuthority::Unchecked,
+            SourceAuthority::Unchecked(Arc::new(tokio::sync::Mutex::new(()))),
         );
         assert_eq!(
             writer.write(b"expired").unwrap_err().kind(),
@@ -1538,7 +1548,7 @@ mod streaming_tests {
                 Instant::now(),
                 Duration::from_secs(2),
                 Duration::from_secs(5),
-                SourceAuthority::Unchecked,
+                SourceAuthority::Unchecked(Arc::new(tokio::sync::Mutex::new(()))),
             );
             for _ in 0..100 {
                 writer.write_all(&[b'h'; 512]).unwrap();

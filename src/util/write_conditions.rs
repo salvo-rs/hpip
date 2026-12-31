@@ -9,16 +9,14 @@ use time::OffsetDateTime;
 use super::entity_tag::{EntityTagList, request_tag_field};
 use super::http_date::request_date;
 
-/// Coordinate conditional checks and namespace mutations made by this server.
-/// Filesystem changes by other processes remain outside this process lock.
-pub static MUTATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Acquire `MUTATION_LOCK` unconditionally from a blocking worker or sync test,
-/// such as when restoring a staged directory after an unlinking error.
-pub(crate) fn lock_mutation_blocking() -> tokio::sync::MutexGuard<'static, ()> {
+/// Acquire this instance's `mutation_lock` unconditionally from a blocking worker
+/// or sync test, such as when restoring a staged directory after an unlinking error.
+pub(crate) fn lock_mutation_blocking(
+    config: &crate::config::AppConfig,
+) -> tokio::sync::OwnedMutexGuard<()> {
     match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => runtime.block_on(MUTATION_LOCK.lock()),
-        Err(_) => MUTATION_LOCK.blocking_lock(),
+        Ok(runtime) => runtime.block_on(config.mutation_lock.clone().lock_owned()),
+        Err(_) => config.mutation_lock.clone().blocking_lock_owned(),
     }
 }
 
@@ -431,7 +429,7 @@ impl Drop for InFlightDeleteGuard<'_> {
 }
 
 pub(crate) struct MutationGuard<'a> {
-    guard: Option<tokio::sync::MutexGuard<'static, ()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     config: &'a crate::config::AppConfig,
     cancelled: Option<&'a mut tokio::sync::oneshot::Receiver<()>>,
 }
@@ -439,7 +437,7 @@ pub(crate) struct MutationGuard<'a> {
 impl<'a> MutationGuard<'a> {
     fn new(
         config: &'a crate::config::AppConfig,
-        guard: tokio::sync::MutexGuard<'static, ()>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
         cancelled: &'a mut tokio::sync::oneshot::Receiver<()>,
     ) -> Self {
         Self {
@@ -452,7 +450,7 @@ impl<'a> MutationGuard<'a> {
     #[cfg(test)]
     pub(crate) fn from_guard(
         config: &'a crate::config::AppConfig,
-        guard: tokio::sync::MutexGuard<'static, ()>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Self {
         Self {
             guard: Some(guard),
@@ -463,12 +461,48 @@ impl<'a> MutationGuard<'a> {
 
     #[cfg(test)]
     pub(crate) fn blocking(config: &'a crate::config::AppConfig) -> Self {
-        Self::from_guard(config, MUTATION_LOCK.blocking_lock())
+        Self::from_guard(config, lock_mutation_blocking(config))
     }
 
-    /// If any path in `paths` overlaps an active unlocked directory deletion,
-    /// release `MUTATION_LOCK`, wait for that deletion (and any rollback) to
-    /// finish, and reacquire `MUTATION_LOCK`. Returns `Ok(true)` when the lock
+    fn reacquire(&mut self) -> Result<(), MutationAborted> {
+        let config = self.config;
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let reacquired = match self.cancelled.as_deref_mut() {
+                    Some(cancelled) => runtime.block_on(mutation_guard(
+                        config,
+                        cancelled,
+                        config.mutation_lock.clone().lock_owned(),
+                    )),
+                    None => (!config.is_shutting_down())
+                        .then(|| runtime.block_on(config.mutation_lock.clone().lock_owned())),
+                }
+                .ok_or(MutationAborted)?;
+                self.guard = Some(reacquired);
+                Ok(())
+            }
+            Err(_) => {
+                if config.is_shutting_down() {
+                    return Err(MutationAborted);
+                }
+                self.guard = Some(config.mutation_lock.clone().blocking_lock_owned());
+                Ok(())
+            }
+        }
+    }
+
+    /// Release `mutation_lock` while executing `work`, then reacquire `mutation_lock`
+    /// unless the request was cancelled or shutdown started.
+    pub(crate) fn unlocked<R>(&mut self, work: impl FnOnce() -> R) -> Result<R, MutationAborted> {
+        drop(self.guard.take());
+        let result = work();
+        self.reacquire()?;
+        Ok(result)
+    }
+
+    /// If any path in `paths` overlaps an active unlocked directory deletion or copy,
+    /// release `mutation_lock`, wait for that operation (and any rollback) to
+    /// finish, and reacquire `mutation_lock`. Returns `Ok(true)` when the lock
     /// was temporarily released so the caller must re-authorize and re-resolve.
     pub(crate) fn wait_if_deleting(&mut self, paths: &[&Path]) -> Result<bool, MutationAborted> {
         if self
@@ -523,16 +557,7 @@ impl<'a> MutationGuard<'a> {
                 if !woke {
                     return Err(MutationAborted);
                 }
-                let reacquired = match self.cancelled.as_deref_mut() {
-                    Some(cancelled) => {
-                        runtime.block_on(mutation_guard(config, cancelled, MUTATION_LOCK.lock()))
-                    }
-                    None => {
-                        (!config.is_shutting_down()).then(|| runtime.block_on(MUTATION_LOCK.lock()))
-                    }
-                }
-                .ok_or(MutationAborted)?;
-                self.guard = Some(reacquired);
+                self.reacquire()?;
                 Ok(true)
             }
             Err(_) => {
@@ -548,7 +573,7 @@ impl<'a> MutationGuard<'a> {
                     active = self.config.in_flight_deletes.cvar.wait(active).unwrap();
                 }
                 drop(active);
-                self.guard = Some(MUTATION_LOCK.blocking_lock());
+                self.reacquire()?;
                 Ok(true)
             }
         }
@@ -569,7 +594,7 @@ pub(crate) async fn mutation_transaction<R: Send + 'static>(
             let guard = runtime.block_on(mutation_guard(
                 &work_config,
                 &mut cancelled,
-                MUTATION_LOCK.lock(),
+                work_config.mutation_lock.clone().lock_owned(),
             ))?;
             Some(work(MutationGuard::new(
                 &work_config,
@@ -590,8 +615,8 @@ pub(crate) async fn mutation_transaction<R: Send + 'static>(
 async fn mutation_guard(
     config: &crate::config::AppConfig,
     cancelled: &mut tokio::sync::oneshot::Receiver<()>,
-    acquire: impl std::future::Future<Output = tokio::sync::MutexGuard<'static, ()>>,
-) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    acquire: impl std::future::Future<Output = tokio::sync::OwnedMutexGuard<()>>,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     let guard = tokio::select! {
         biased;
         _ = &mut *cancelled => return None,
@@ -615,15 +640,14 @@ mod mutation_grant_tests {
     use super::*;
     use crate::test_support::{TestDir, config};
 
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     #[tokio::test]
     async fn cancellation_and_shutdown_during_the_lock_poll_discard_the_grant() {
         for shutdown in [false, true] {
             let fixture = TestDir::new();
             let config = config(fixture.path(), &[]);
             let (sender, mut cancelled) = tokio::sync::oneshot::channel::<()>();
-            let guard = LOCK.lock().await;
+            let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+            let guard = lock.clone().lock_owned().await;
             let mut grant = Some(guard);
             let mut sender = Some(sender);
             // The cancellation branch is polled first and is still Pending.
@@ -641,7 +665,7 @@ mod mutation_grant_tests {
                     .await
                     .is_none()
             );
-            assert!(LOCK.try_lock().is_ok());
+            assert!(lock.try_lock().is_ok());
         }
     }
 

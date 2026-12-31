@@ -1,5 +1,8 @@
 # Build artifacts
 **/target/
+fuzz/Cargo.lock
+fuzz/artifacts/
+fuzz/corpus/
 
 # Editor
 .vscode/

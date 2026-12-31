@@ -66,6 +66,10 @@ jobs:
       - name: Run tests
         timeout-minutes: 20
         run: cargo +1.99.0 test --locked --all-targets --target ${{ matrix.target }}
+      - name: Check fuzz harness
+        run: |
+          cargo +1.99.0 clippy --manifest-path fuzz/Cargo.toml --all-targets --target ${{ matrix.target }} -- -D warnings
+          cargo +1.99.0 test --manifest-path fuzz/Cargo.toml --target ${{ matrix.target }}
       - name: Validate Unix installer
         run: bash .github/scripts/test-install.sh
       - name: Build release

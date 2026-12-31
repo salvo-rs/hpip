@@ -7,7 +7,6 @@ use std::sync::Arc;
 use salvo::prelude::*;
 
 use crate::config::AppConfig;
-use crate::util::write_conditions::MUTATION_LOCK;
 
 pub(super) fn request(req: &Request) -> Request {
     let mut snapshot = Request::new();
@@ -38,7 +37,7 @@ pub(super) async fn run<R: Send + 'static>(
 pub(super) async fn run_metadata<R: Send + 'static>(
     req: &Request,
     config: &Arc<AppConfig>,
-    work: impl FnOnce(&mut Request, &Arc<AppConfig>, tokio::sync::MutexGuard<'static, ()>) -> R
+    work: impl FnOnce(&mut Request, &Arc<AppConfig>, tokio::sync::OwnedMutexGuard<()>) -> R
     + Send
     + 'static,
 ) -> Result<R, StatusCode> {
@@ -60,17 +59,18 @@ enum SnapshotPool {
 async fn run_in_pool<R: Send + 'static>(
     req: &Request,
     config: &Arc<AppConfig>,
-    work: impl FnOnce(&mut Request, &Arc<AppConfig>, tokio::sync::MutexGuard<'static, ()>) -> R
+    work: impl FnOnce(&mut Request, &Arc<AppConfig>, tokio::sync::OwnedMutexGuard<()>) -> R
     + Send
     + 'static,
     timeout: std::time::Duration,
     pool: SnapshotPool,
 ) -> Result<R, StatusCode> {
     if timeout.is_zero() {
+        config.metrics.record_service_unavailable();
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let deadline = tokio::time::Instant::now() + timeout;
-    tokio::time::timeout_at(deadline, async {
+    let result = tokio::time::timeout_at(deadline, async {
         let mut req = request(req);
         let work_config = config.clone();
         // Dropping the request future closes this channel, including while the
@@ -82,7 +82,7 @@ async fn run_in_pool<R: Send + 'static>(
                 &work_config,
                 &mut cancelled,
                 deadline,
-                MUTATION_LOCK.lock(),
+                work_config.mutation_lock.clone().lock_owned(),
             ));
             let Some(guard) = guard else {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -104,15 +104,19 @@ async fn run_in_pool<R: Send + 'static>(
         result
     })
     .await
-    .unwrap_or(Err(StatusCode::SERVICE_UNAVAILABLE))
+    .unwrap_or(Err(StatusCode::SERVICE_UNAVAILABLE));
+    if matches!(result, Err(StatusCode::SERVICE_UNAVAILABLE)) {
+        config.metrics.record_service_unavailable();
+    }
+    result
 }
 
 async fn snapshot_guard(
     config: &AppConfig,
     cancelled: &mut tokio::sync::oneshot::Receiver<()>,
     deadline: tokio::time::Instant,
-    lock: impl std::future::Future<Output = tokio::sync::MutexGuard<'static, ()>>,
-) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    lock: impl std::future::Future<Output = tokio::sync::OwnedMutexGuard<()>>,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     let guard = tokio::select! {
         biased;
         _ = &mut *cancelled => return None,
@@ -190,15 +194,15 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_during_lock_grant_does_not_start_a_snapshot() {
-        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
         let dir = crate::test_support::TestDir::new();
         let config = crate::test_support::config(dir.path(), &[]);
         let (cancel_on_drop, mut cancelled) = tokio::sync::oneshot::channel::<()>();
         let mut cancellation = Some(cancel_on_drop);
-        let mut granted = Some(LOCK.lock().await);
+        let mut granted = Some(lock.clone().lock_owned().await);
         // Model cancellation after the biased select polls its cancellation
         // branch but before the ready lock future grants the namespace lock.
-        let lock = std::future::poll_fn(move |_| {
+        let lock_fut = std::future::poll_fn(move |_| {
             drop(cancellation.take());
             std::task::Poll::Ready(granted.take().unwrap())
         });
@@ -206,14 +210,14 @@ mod tests {
             &config,
             &mut cancelled,
             tokio::time::Instant::now() + std::time::Duration::from_secs(2),
-            lock,
+            lock_fut,
         )
         .await;
         assert!(
             guard.is_none(),
             "cancelled snapshot received a namespace guard"
         );
-        assert!(LOCK.try_lock().is_ok());
+        assert!(lock.try_lock().is_ok());
     }
 
     #[tokio::test]
@@ -226,7 +230,7 @@ mod tests {
         std::fs::write(&replacement, &content).unwrap();
         let config = crate::test_support::config(dir.path(), &["-e"]);
         let service = Service::new(crate::build_router(config.clone()));
-        let guard = MUTATION_LOCK.lock().await;
+        let guard = config.mutation_lock.lock().await;
         let request = tokio::spawn(async move {
             TestClient::get("http://localhost/data")
                 .send(&service)
@@ -247,9 +251,12 @@ mod tests {
         assert_eq!(response.headers()["content-type"], "text/plain");
         // A large response is still waiting for its body consumer. Publication
         // can proceed and must not change either the source bytes or MIME.
-        let _guard = tokio::time::timeout(std::time::Duration::from_secs(2), MUTATION_LOCK.lock())
-            .await
-            .unwrap();
+        let _guard = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            config.mutation_lock.lock(),
+        )
+        .await
+        .unwrap();
         std::fs::write(&replacement, [0_u8; 100]).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
         assert_eq!(response.take_bytes(None).await.unwrap().as_ref(), content);
@@ -326,7 +333,7 @@ mod tests {
     async fn cancelling_a_waiting_snapshot_releases_its_worker_without_the_namespace_lock() {
         let dir = crate::test_support::TestDir::new();
         let config = crate::test_support::config(dir.path(), &[]);
-        let _guard = MUTATION_LOCK.lock().await;
+        let _guard = config.mutation_lock.lock().await;
         let request_config = config.clone();
         let request = tokio::spawn(async move {
             let req = Request::new();
@@ -379,16 +386,19 @@ mod tests {
             unsafe { libc::fcntl(opened.source.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
             0
         );
-        let _guard = tokio::time::timeout(std::time::Duration::from_secs(2), MUTATION_LOCK.lock())
-            .await
-            .unwrap();
+        let _guard = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            config.mutation_lock.lock(),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn shutdown_releases_an_admitted_snapshot_waiting_for_the_namespace() {
         let dir = crate::test_support::TestDir::new();
         let config = crate::test_support::config(dir.path(), &[]);
-        let guard = MUTATION_LOCK.lock().await;
+        let guard = config.mutation_lock.lock().await;
         let request_config = config.clone();
         let mut request = tokio::spawn(async move {
             let req = Request::new();
@@ -426,7 +436,7 @@ mod tests {
     async fn snapshot_deadline_covers_the_admitted_namespace_wait() {
         let dir = crate::test_support::TestDir::new();
         let config = crate::test_support::config(dir.path(), &[]);
-        let _guard = MUTATION_LOCK.lock().await;
+        let _guard = config.mutation_lock.lock().await;
         let request = Request::new();
         for pool in [SnapshotPool::Read, SnapshotPool::Metadata] {
             let semaphore = match pool {
@@ -491,7 +501,7 @@ mod tests {
                 let dir = crate::test_support::TestDir::new();
                 std::fs::write(dir.path().join("file.txt"), "fixture").unwrap();
                 let config = crate::test_support::config(dir.path(), &["-d"]);
-                let guard = MUTATION_LOCK.lock().await;
+                let guard = config.mutation_lock.lock().await;
                 let request_config = config.clone();
                 let mut request = tokio::spawn(async move {
                     if propfind {

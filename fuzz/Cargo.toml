@@ -1,0 +1,30 @@
+[package]
+name = "hpip-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.95"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+hpip = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "fuzz_webdav_xml"
+path = "fuzz_targets/fuzz_webdav_xml.rs"
+test = true
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_http_headers"
+path = "fuzz_targets/fuzz_http_headers.rs"
+test = true
+doc = false
+bench = false
