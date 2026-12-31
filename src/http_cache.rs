@@ -15,6 +15,17 @@ pub fn preconditions(
     evaluate_preconditions(req, res, etag, Some(modified))
 }
 
+/// Non-mutating check reporting whether `preconditions` would short-circuit with
+/// `304 Not Modified` or `412 Precondition Failed` without sending a body.
+pub fn would_block_preconditions(
+    req: &Request,
+    etag: Option<&str>,
+    modified: OffsetDateTime,
+) -> bool {
+    let mut probe = Response::new();
+    preconditions(req, &mut probe, etag, modified)
+}
+
 /// Evaluate preconditions for an existing file without a confirmed strong ETag
 /// (such as files `>= MAX_VERIFIED_FILE_SIZE`, special files, or files mutated
 /// mid-request). Never emits a false 304 from tags or restored timestamps, while

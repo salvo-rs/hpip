@@ -209,6 +209,7 @@ pub struct AppConfig {
     pub archives: bool,
     pub global_auth_data: Option<(String, Option<String>)>,
     pub path_auth_data: BTreeMap<String, Option<(String, Option<String>)>>,
+    pub temp_directory: PathBuf,
     pub writes_temp_dir: Option<(String, PathBuf)>,
     pub upload_limit: u64,
     pub encoded_temp_dir: Option<(String, PathBuf)>,
@@ -315,6 +316,7 @@ impl AppConfig {
             archives: opts.archives,
             global_auth_data,
             path_auth_data,
+            temp_directory: opts.temp_directory.1.clone(),
             writes_temp_dir: AppConfig::temp_subdir(
                 &opts.temp_directory,
                 opts.allow_writes,
@@ -696,6 +698,21 @@ impl AppConfig {
             && fs::create_dir_all(temp_dir).is_ok()
         {
             log_msg(self.log, &format!("Created temp dir {}", temp_name));
+        }
+    }
+
+    /// Directory used for short-lived anonymous/delete-on-close body snapshots.
+    /// Reuses the instance's configured `temp_directory` whenever it already exists
+    /// (such as under `InstanceTemp` or active temp subdirs), falling back to
+    /// `HPIP_TEST_ROOT` / `std::env::temp_dir()` so read-only hosted directories are
+    /// never polluted when `-t` points inside a test fixture without `InstanceTemp`.
+    pub fn snapshot_temp_base_dir(&self) -> PathBuf {
+        if self.temp_directory.is_dir() {
+            self.temp_directory.clone()
+        } else {
+            std::env::var_os("HPIP_TEST_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
         }
     }
 

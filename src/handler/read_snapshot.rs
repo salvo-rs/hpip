@@ -164,7 +164,7 @@ async fn snapshot_guard(
 
 #[cfg(test)]
 pub(super) mod test_hooks {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -178,6 +178,11 @@ pub(super) mod test_hooks {
     fn post_digest_registry() -> &'static Mutex<HashMap<PathBuf, HookFn>> {
         static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, HookFn>>> = OnceLock::new();
         REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn snapshot_fail_registry() -> &'static Mutex<HashSet<PathBuf>> {
+        static REGISTRY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashSet::new()))
     }
 
     fn hook_key(path: &Path) -> PathBuf {
@@ -231,6 +236,24 @@ pub(super) mod test_hooks {
         }
     }
 
+    pub struct SnapshotFailHookGuard {
+        path: PathBuf,
+    }
+
+    impl SnapshotFailHookGuard {
+        pub fn install(path: &Path) -> Self {
+            let key = hook_key(path);
+            snapshot_fail_registry().lock().unwrap().insert(key.clone());
+            Self { path: key }
+        }
+    }
+
+    impl Drop for SnapshotFailHookGuard {
+        fn drop(&mut self) {
+            snapshot_fail_registry().lock().unwrap().remove(&self.path);
+        }
+    }
+
     pub fn run_pre_sniff(path: &Path) {
         let key = hook_key(path);
         let hook = pre_sniff_registry().lock().unwrap().get(&key).cloned();
@@ -246,6 +269,11 @@ pub(super) mod test_hooks {
             hook(path);
         }
     }
+
+    pub fn should_fail_snapshot(path: &Path) -> bool {
+        let key = hook_key(path);
+        snapshot_fail_registry().lock().unwrap().contains(&key)
+    }
 }
 
 pub(super) struct OpenedFile {
@@ -254,6 +282,8 @@ pub(super) struct OpenedFile {
     pub metadata: Metadata,
     pub mime: String,
     pub version: crate::util::ContentVersion,
+    pub body_snapshot: Option<crate::util::VerifiedBodySnapshot>,
+    pub mutated_mid_request: bool,
     pub encoding_candidate: Option<(crate::config::EncodingType, super::get::EncodedLookup)>,
 }
 
@@ -277,29 +307,87 @@ impl OpenedFile {
             metadata,
             mime,
             version: crate::util::ContentVersion::Unverified,
+            body_snapshot: None,
+            mutated_mid_request: false,
             encoding_candidate: None,
         })
     }
 
-    /// Compute a verified content snapshot digest and resolve any warm compressed
-    /// cache entry on the `read_snapshot_jobs` blocking worker after releasing
-    /// `mutation_lock`, keeping all synchronous disk I/O off Tokio async threads.
-    pub fn finalize_unlocked(&mut self, req: &Request, config: &AppConfig) {
-        self.version = match self.source.metadata() {
-            Ok(fresh_meta) => {
-                let computed =
-                    crate::util::ContentVersion::from_open_file(&mut self.source, &fresh_meta)
-                        .unwrap_or(crate::util::ContentVersion::Unverified);
-                self.metadata = self.source.metadata().unwrap_or(fresh_meta);
-                computed
-            }
-            Err(_) => crate::util::ContentVersion::Unverified,
+    /// Compute a verified content snapshot digest (plus an immutable body snapshot
+    /// for `GET` responses that will stream an identity or `Range` body) and resolve
+    /// any warm compressed cache entry on the `read_snapshot_jobs` blocking worker
+    /// after releasing `mutation_lock`.
+    pub fn finalize_unlocked(&mut self, req: &Request, config: &AppConfig, for_get_body: bool) {
+        let Ok(fresh_meta) = self.source.metadata() else {
+            self.version = crate::util::ContentVersion::Unverified;
+            self.body_snapshot = None;
+            return;
         };
         #[cfg(test)]
+        let force_snap_fail = test_hooks::should_fail_snapshot(&self.path);
+        #[cfg(not(test))]
+        let force_snap_fail = false;
+        let snap_base = (!force_snap_fail).then(|| config.snapshot_temp_base_dir());
+
+        let has_single_byte_range = req
+            .headers()
+            .get(salvo::http::header::RANGE)
+            .and_then(|header| header.to_str().ok())
+            .is_some_and(|range| range.starts_with("bytes=") && !range.contains(','));
+        let enc_candidate = if has_single_byte_range {
+            None
+        } else {
+            super::get::file_encoding_candidate(req, config, &self.path, fresh_meta.len())
+        };
+        let has_cond_headers = req
+            .headers()
+            .contains_key(salvo::http::header::IF_NONE_MATCH)
+            || req.headers().contains_key(salvo::http::header::IF_MATCH)
+            || req
+                .headers()
+                .contains_key(salvo::http::header::IF_UNMODIFIED_SINCE)
+            || req
+                .headers()
+                .contains_key(salvo::http::header::IF_MODIFIED_SINCE);
+
+        if for_get_body && enc_candidate.is_none() && !has_cond_headers {
+            if force_snap_fail && fresh_meta.len() > crate::util::INLINE_VERIFIED_LIMIT {
+                self.version = crate::util::ContentVersion::Unverified;
+                self.body_snapshot = None;
+            } else {
+                let (version, body_snapshot) =
+                    crate::util::ContentVersion::from_open_file_with_snapshot(
+                        &mut self.source,
+                        &fresh_meta,
+                        snap_base.as_deref(),
+                    )
+                    .unwrap_or((crate::util::ContentVersion::Unverified, None));
+                self.version = version;
+                self.body_snapshot = body_snapshot;
+            }
+            self.metadata = self.source.metadata().unwrap_or(fresh_meta);
+            #[cfg(test)]
+            test_hooks::run_post_digest(&self.path);
+            return;
+        }
+
+        self.version = crate::util::ContentVersion::from_open_file(&mut self.source, &fresh_meta)
+            .unwrap_or(crate::util::ContentVersion::Unverified);
+        self.metadata = self.source.metadata().unwrap_or(fresh_meta);
+        if for_get_body {
+            self.body_snapshot = self
+                .version
+                .verified()
+                .and_then(|v| v.inline_bytes.clone())
+                .map(crate::util::VerifiedBodySnapshot::Inline);
+        }
+        #[cfg(test)]
         test_hooks::run_post_digest(&self.path);
+
         if let Some(verified) = self.version.verified().cloned()
             && let Some(encoding) =
                 super::get::file_encoding_candidate(req, config, &self.path, verified.len)
+            && !(for_get_body && has_single_byte_range)
         {
             let lookup = super::get::warm_cached_file_encoding(
                 config,
@@ -308,6 +396,50 @@ impl OpenedFile {
                 encoding,
             );
             self.encoding_candidate = Some((encoding, lookup));
+        }
+
+        if !for_get_body {
+            return;
+        }
+
+        // If `GET` will serve an identity body (`enc_candidate` absent or cached
+        // negative) and preconditions do not short-circuit with `304`/`412`,
+        // materialize the immutable body snapshot now before leaving the worker.
+        let needs_identity_body = enc_candidate.is_none()
+            || matches!(
+                self.encoding_candidate,
+                Some((_, super::get::EncodedLookup::Negative))
+            );
+        if needs_identity_body
+            && self.body_snapshot.is_none()
+            && let Some(verified) = self.version.verified().cloned()
+        {
+            let modified = crate::util::file_time_modified(&self.metadata);
+            let quoted = verified.quoted_strong_etag();
+            if !crate::http_cache::would_block_preconditions(req, Some(&quoted), modified) {
+                match snap_base.as_deref() {
+                    Some(base) => {
+                        match verified.materialize_temp_snapshot(&mut self.source, base) {
+                            crate::util::BodySnapshotOutcome::Ready(snap) => {
+                                self.body_snapshot = Some(snap);
+                            }
+                            crate::util::BodySnapshotOutcome::Unavailable => {
+                                self.version = crate::util::ContentVersion::Unverified;
+                            }
+                            crate::util::BodySnapshotOutcome::SourceMutated => {
+                                self.version = crate::util::ContentVersion::Unverified;
+                                self.mutated_mid_request = true;
+                                if let Ok(updated) = self.source.metadata() {
+                                    self.metadata = updated;
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        self.version = crate::util::ContentVersion::Unverified;
+                    }
+                }
+            }
         }
     }
 }

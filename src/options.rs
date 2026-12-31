@@ -216,11 +216,19 @@ impl Options {
         Self::from_cli(Cli::parse())
     }
 
+    pub fn parse_from<I, T>(args: I) -> Result<Options, Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        Self::from_cli(Cli::try_parse_from(args).map_err(|e| Error(e.to_string()))?)
+    }
+
     #[cfg(test)]
     pub(crate) fn parse_test(root: &std::path::Path, flags: &[&str]) -> Result<Options, Error> {
         let mut args = vec![OsString::from("hpip"), root.as_os_str().to_owned()];
         args.extend(flags.iter().map(OsString::from));
-        Self::from_cli(Cli::try_parse_from(args).map_err(|e| Error(e.to_string()))?)
+        Self::parse_from(args)
     }
 
     fn from_cli(cli: Cli) -> Result<Options, Error> {

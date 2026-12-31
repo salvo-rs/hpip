@@ -28,7 +28,7 @@ pub async fn handle_get(req: &mut Request, depot: &mut Depot, res: &mut Response
         select_get_snapshot,
         |work_req, work_config, mut snapshot| {
             if let GetSnapshot::File(opened) = &mut snapshot {
-                opened.finalize_unlocked(work_req, work_config);
+                opened.finalize_unlocked(work_req, work_config, true);
             }
             snapshot
         },
@@ -319,8 +319,14 @@ pub(super) async fn serve_open_file(
     let mut file = tokio::fs::File::from_std(opened.source);
     let mime_type = opened.mime;
     let mut version = opened.version;
+    let mut body_snapshot = opened.body_snapshot.or_else(|| {
+        version
+            .verified()
+            .and_then(|v| v.inline_bytes.clone())
+            .map(VerifiedBodySnapshot::Inline)
+    });
     let precomputed_encoding = opened.encoding_candidate;
-    let mut mutated_mid_request = false;
+    let mut mutated_mid_request = opened.mutated_mid_request;
     let remote = req.remote_addr().to_string();
 
     let mut modified = file_time_modified(&metadata);
@@ -355,18 +361,25 @@ pub(super) async fn serve_open_file(
             .map(str::to_owned)
     {
         if let ContentVersion::Verified(verified) = &version
-            && verified.inline_bytes.is_none()
-            && !verify_tokio_file_still_matches(config, &file, verified).await
+            && body_snapshot.is_none()
         {
-            version = ContentVersion::Unverified;
-            mutated_mid_request = true;
-            if let Ok(fresh) = file.metadata().await {
-                metadata = fresh;
-                modified = file_time_modified(&metadata);
-                flen = file_length(&metadata, &req_p);
+            match materialize_tokio_file_snapshot(config, &file, req_p, verified).await {
+                BodySnapshotOutcome::Ready(snap) => body_snapshot = Some(snap),
+                BodySnapshotOutcome::Unavailable => version = ContentVersion::Unverified,
+                BodySnapshotOutcome::SourceMutated => {
+                    version = ContentVersion::Unverified;
+                    mutated_mid_request = true;
+                    if let Ok(fresh) = file.metadata().await {
+                        metadata = fresh;
+                        modified = file_time_modified(&metadata);
+                        flen = file_length(&metadata, &req_p);
+                    }
+                }
             }
         }
-        let quoted_etag = version.quoted_strong_etag();
+        let quoted_etag = version
+            .quoted_strong_etag()
+            .filter(|_| body_snapshot.is_some());
         let range_ok = match quoted_etag.as_deref() {
             Some(tag) => crate::http_cache::range_matches(req, tag, modified),
             None => crate::http_cache::range_matches_unverified(req),
@@ -385,19 +398,21 @@ pub(super) async fn serve_open_file(
             if blocked {
                 return;
             }
-            let inline_bytes = version.verified().and_then(|v| v.inline_bytes.clone());
+            let range_source = match body_snapshot.take() {
+                Some(snapshot) => RangeBodySource::Snapshot(snapshot),
+                None => RangeBodySource::MutableFile(file),
+            };
             handle_get_file_range(
                 req,
                 res,
                 config,
-                file,
+                range_source,
                 RangeRepresentation {
                     path: req_p,
                     mime_type: &mime_type,
                     flen,
                     modified,
                     quoted_etag: quoted_etag.as_deref(),
-                    inline_bytes,
                 },
                 &range,
             )
@@ -471,6 +486,7 @@ pub(super) async fn serve_open_file(
             EncodedOutcome::NotEncoded => {}
             EncodedOutcome::SourceMutated => {
                 version = ContentVersion::Unverified;
+                body_snapshot = None;
                 mutated_mid_request = true;
                 if let Ok(fresh) = file.metadata().await {
                     metadata = fresh;
@@ -489,19 +505,28 @@ pub(super) async fn serve_open_file(
         return;
     }
     if let ContentVersion::Verified(verified) = &version
-        && verified.inline_bytes.is_none()
-        && !verify_tokio_file_still_matches(config, &file, verified).await
+        && body_snapshot.is_none()
     {
-        version = ContentVersion::Unverified;
-        mutated_mid_request = true;
-        if let Ok(fresh) = file.metadata().await {
-            metadata = fresh;
-            modified = file_time_modified(&metadata);
-            flen = file_length(&metadata, &req_p);
+        match materialize_tokio_file_snapshot(config, &file, req_p, verified).await {
+            BodySnapshotOutcome::Ready(snap) => body_snapshot = Some(snap),
+            BodySnapshotOutcome::Unavailable => version = ContentVersion::Unverified,
+            BodySnapshotOutcome::SourceMutated => {
+                version = ContentVersion::Unverified;
+                mutated_mid_request = true;
+                if let Ok(fresh) = file.metadata().await {
+                    metadata = fresh;
+                    modified = file_time_modified(&metadata);
+                    flen = file_length(&metadata, &req_p);
+                }
+            }
         }
     }
 
-    let quoted_etag = version.quoted_strong_etag();
+    // Never emit a strong ETag unless the response body is backed by an immutable
+    // `VerifiedBodySnapshot` (`Inline` bytes or anonymous/delete-on-close `TempFile`).
+    let quoted_etag = version
+        .quoted_strong_etag()
+        .filter(|_| body_snapshot.is_some());
     let blocked = if mutated_mid_request || quoted_etag.is_none() {
         crate::http_cache::unverified_file_preconditions(
             req,
@@ -516,44 +541,59 @@ pub(super) async fn serve_open_file(
         return;
     }
 
-    let inline_bytes = if let ContentVersion::Verified(verified) = &mut version
-        && let Some(bytes) = verified.inline_bytes.take()
-    {
-        flen = bytes.len() as u64;
-        Some(bytes)
-    } else {
-        if !is_device(&metadata.file_type())
-            && file.seek(std::io::SeekFrom::Start(0)).await.is_err()
-        {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            return;
+    enum PreparedBody {
+        Inline(salvo::hyper::body::Bytes),
+        Stream(tokio::fs::File),
+    }
+
+    let prepared_body = match body_snapshot.take() {
+        Some(VerifiedBodySnapshot::Inline(bytes)) => {
+            flen = bytes.len() as u64;
+            PreparedBody::Inline(bytes)
         }
-        if !is_device(&metadata.file_type()) && flen <= INLINE_IDENTITY_LIMIT {
-            let mut buf = Vec::with_capacity(flen as usize);
-            if (&mut file)
-                .take(INLINE_IDENTITY_LIMIT + 1)
-                .read_to_end(&mut buf)
-                .await
-                .is_err()
+        Some(VerifiedBodySnapshot::TempFile(snap_file)) => {
+            let mut snap = tokio::fs::File::from_std(snap_file);
+            if snap.seek(std::io::SeekFrom::Start(0)).await.is_err() {
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                return;
+            }
+            PreparedBody::Stream(snap)
+        }
+        None => {
+            debug_assert!(quoted_etag.is_none());
+            if !is_device(&metadata.file_type())
+                && file.seek(std::io::SeekFrom::Start(0)).await.is_err()
             {
                 res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
                 return;
             }
-            if (buf.len() as u64) <= INLINE_IDENTITY_LIMIT {
-                flen = buf.len() as u64;
-                Some(salvo::hyper::body::Bytes::from(buf))
-            } else {
-                if file.seek(std::io::SeekFrom::Start(0)).await.is_err() {
+            if !is_device(&metadata.file_type()) && flen <= INLINE_IDENTITY_LIMIT {
+                let mut buf = Vec::with_capacity(flen as usize);
+                if (&mut file)
+                    .take(INLINE_IDENTITY_LIMIT + 1)
+                    .read_to_end(&mut buf)
+                    .await
+                    .is_err()
+                {
                     res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
                     return;
                 }
-                if let Ok(fresh) = file.metadata().await {
-                    flen = file_length(&fresh, &req_p);
+                if (buf.len() as u64) <= INLINE_IDENTITY_LIMIT {
+                    flen = buf.len() as u64;
+                    PreparedBody::Inline(salvo::hyper::body::Bytes::from(buf))
+                } else {
+                    if file.seek(std::io::SeekFrom::Start(0)).await.is_err() {
+                        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                        return;
+                    }
+                    if let Ok(fresh) = file.metadata().await {
+                        flen = file_length(&fresh, &req_p);
+                    }
+                    PreparedBody::Stream(file)
                 }
-                None
+            } else {
+                PreparedBody::Stream(file)
             }
-        } else {
-            None
         }
     };
 
@@ -579,10 +619,11 @@ pub(super) async fn serve_open_file(
     );
     res.headers_mut()
         .insert(salvo::http::header::SERVER, USER_AGENT.parse().unwrap());
-    if let Some(bytes) = inline_bytes {
-        res.body(salvo::http::ResBody::Once(bytes));
-    } else {
-        stream_file(res, file, flen);
+    match prepared_body {
+        PreparedBody::Inline(bytes) => {
+            res.body(salvo::http::ResBody::Once(bytes));
+        }
+        PreparedBody::Stream(stream_source) => stream_file(res, stream_source, flen),
     }
 }
 
@@ -646,6 +687,38 @@ pub(super) async fn verify_tokio_file_still_matches(
         return false;
     };
     job.await.unwrap_or(false)
+}
+
+async fn materialize_tokio_file_snapshot(
+    config: &Arc<AppConfig>,
+    file: &tokio::fs::File,
+    path: &Path,
+    verified: &VerifiedContent,
+) -> BodySnapshotOutcome {
+    if let Some(bytes) = &verified.inline_bytes {
+        return BodySnapshotOutcome::Ready(VerifiedBodySnapshot::Inline(bytes.clone()));
+    }
+    #[cfg(test)]
+    if super::read_snapshot::test_hooks::should_fail_snapshot(path) {
+        return BodySnapshotOutcome::Unavailable;
+    }
+    #[cfg(not(test))]
+    let _ = path;
+    let Ok(cloned) = file.try_clone().await else {
+        return BodySnapshotOutcome::Unavailable;
+    };
+    let mut std_file = cloned.into_std().await;
+    let verified_clone = verified.clone();
+    let base_dir = config.snapshot_temp_base_dir();
+    let Some(job) = config
+        .spawn_read_snapshot(move || {
+            verified_clone.materialize_temp_snapshot(&mut std_file, &base_dir)
+        })
+        .await
+    else {
+        return BodySnapshotOutcome::Unavailable;
+    };
+    job.await.unwrap_or(BodySnapshotOutcome::Unavailable)
 }
 
 /// Inspect the verified content-digest cache on the `read_snapshot_jobs` worker
@@ -1037,20 +1110,24 @@ impl Drop for PendingEncoding {
 #[path = "encoding_cleanup_tests.rs"]
 mod encoding_cleanup_tests;
 
+enum RangeBodySource {
+    Snapshot(VerifiedBodySnapshot),
+    MutableFile(tokio::fs::File),
+}
+
 struct RangeRepresentation<'a> {
     path: &'a Path,
     mime_type: &'a str,
     flen: u64,
     modified: ::time::OffsetDateTime,
     quoted_etag: Option<&'a str>,
-    inline_bytes: Option<salvo::hyper::body::Bytes>,
 }
 
 async fn handle_get_file_range(
     req: &mut Request,
     res: &mut Response,
     config: &AppConfig,
-    mut file: tokio::fs::File,
+    source: RangeBodySource,
     representation: RangeRepresentation<'_>,
     range_str: &str,
 ) {
@@ -1060,7 +1137,6 @@ async fn handle_get_file_range(
         flen,
         modified,
         quoted_etag,
-        inline_bytes,
     } = representation;
     let remote = req.remote_addr().to_string();
 
@@ -1086,10 +1162,27 @@ async fn handle_get_file_range(
     );
 
     let content_len = to - from + 1;
-    if inline_bytes.is_none() && file.seek(std::io::SeekFrom::Start(from)).await.is_err() {
-        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        return;
-    }
+    let seeked_stream = match source {
+        RangeBodySource::Snapshot(VerifiedBodySnapshot::Inline(bytes)) => {
+            Err(bytes.slice(from as usize..=to as usize))
+        }
+        RangeBodySource::Snapshot(VerifiedBodySnapshot::TempFile(snap_file)) => {
+            let mut snap = tokio::fs::File::from_std(snap_file);
+            if snap.seek(std::io::SeekFrom::Start(from)).await.is_err() {
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                return;
+            }
+            Ok(snap)
+        }
+        RangeBodySource::MutableFile(mut file) => {
+            debug_assert!(quoted_etag.is_none());
+            if file.seek(std::io::SeekFrom::Start(from)).await.is_err() {
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                return;
+            }
+            Ok(file)
+        }
+    };
 
     res.status_code(StatusCode::PARTIAL_CONTENT);
     res.headers_mut().insert(
@@ -1117,14 +1210,16 @@ async fn handle_get_file_range(
         .insert(salvo::http::header::ACCEPT_RANGES, "bytes".parse().unwrap());
     res.headers_mut()
         .insert(salvo::http::header::SERVER, USER_AGENT.parse().unwrap());
-    if let Some(bytes) = inline_bytes {
-        let slice = bytes.slice(from as usize..=to as usize);
-        let mut sender = res.channel();
-        tokio::spawn(async move {
-            let _ = sender.send_data(slice).await;
-        });
-    } else {
-        stream_file(res, file, content_len);
+    match seeked_stream {
+        Err(slice) => {
+            let mut sender = res.channel();
+            tokio::spawn(async move {
+                let _ = sender.send_data(slice).await;
+            });
+        }
+        Ok(stream_source) => {
+            stream_file(res, stream_source, content_len);
+        }
     }
 }
 
@@ -2194,6 +2289,8 @@ mod snapshot_tests {
                     metadata,
                     mime: "text/plain".into(),
                     version,
+                    body_snapshot: None,
+                    mutated_mid_request: false,
                     encoding_candidate: None,
                 },
             )

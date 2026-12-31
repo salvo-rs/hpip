@@ -11,9 +11,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_NOT_SUPPORTED, FILETIME,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo,
-    FileIdInfo, GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    SetFileTime,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO,
+    FILE_FLAG_DELETE_ON_CLOSE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo, FileIdInfo,
+    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileTime,
 };
 
 /// Get windows-style attributes for the specified file
@@ -149,6 +149,35 @@ impl HandleStamp {
         let stamp_ticks = change_time as u128;
         now_ticks <= stamp_ticks.saturating_add(1_000_000)
     }
+}
+
+/// Create a short-lived read/write temporary file inside `base_dir` backed by
+/// `FILE_ATTRIBUTE_TEMPORARY` (RAM cache preference) and `FILE_FLAG_DELETE_ON_CLOSE`
+/// (automatic kernel deletion when the handle closes).
+pub fn open_anonymous_temp_file(base_dir: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(base_dir)?;
+    for _ in 0..4 {
+        let mut rnd = [0_u8; 16];
+        getrandom::fill(&mut rnd)
+            .map_err(|err| io::Error::other(format!("getrandom failed: {err}")))?;
+        let candidate = base_dir.join(format!(".hpip-snap-{:032x}.tmp", u128::from_le_bytes(rnd)));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .attributes(FILE_ATTRIBUTE_TEMPORARY)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok(file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique snapshot temporary file",
+    ))
 }
 
 fn is_legacy_unsupported_query(error: &io::Error) -> bool {

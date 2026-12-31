@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use salvo::prelude::*;
 use salvo::test::{RequestBuilder, ResponseExt, TestClient};
 
-use super::read_snapshot::test_hooks::{PostDigestHookGuard, PreSniffHookGuard};
+use super::read_snapshot::test_hooks::{
+    PostDigestHookGuard, PreSniffHookGuard, SnapshotFailHookGuard,
+};
 use crate::config::{AppConfig, EncodingParams};
 use crate::encoding::MidCompressHookGuard;
 use crate::options::Options;
@@ -944,6 +946,8 @@ async fn unverified_files_enforce_if_unmodified_since_without_emitting_false_304
             metadata,
             mime: "application/octet-stream".into(),
             version: crate::util::ContentVersion::Unverified,
+            body_snapshot: None,
+            mutated_mid_request: false,
             encoding_candidate: None,
         }
     };
@@ -1303,4 +1307,157 @@ async fn unix_unreadable_and_fifo_extensionless_targets_negotiate_accept_via_sin
         let _ = fs::set_permissions(&secret, fs::Permissions::from_mode(0o600));
         assert_eq!(res.status_code, Some(StatusCode::FORBIDDEN));
     }
+}
+
+#[tokio::test]
+async fn review_stream_version() {
+    let dir = TestDir::new();
+    let path = dir.path().join("doc.txt");
+    fs::write(&path, vec![b'a'; 131072]).unwrap();
+    let service = Service::new(crate::build_router(config(dir.path(), &[])));
+    let mut res = TestClient::get("http://localhost/doc.txt")
+        .add_header("Accept-Encoding", "identity", true)
+        .send(&service)
+        .await;
+    let tag = res.headers()["etag"].to_str().unwrap().to_owned();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&vec![b'b'; 131072])
+        .unwrap();
+    let bytes = res.take_bytes(None).await.unwrap();
+    assert_eq!(tag, format!("\"v1-{}\"", blake3::hash(&bytes).to_hex()));
+}
+
+#[tokio::test]
+async fn large_range_and_conditional_get_stream_immutable_snapshot_across_post_header_overwrite() {
+    let dir = TestDir::new();
+    let path = dir.path().join("large_range.bin");
+    let mut original = vec![b'a'; 65_536];
+    original.extend(std::iter::repeat_n(b'c', 65_536));
+    assert_eq!(original.len(), 131_072);
+    fs::write(&path, &original).unwrap();
+    let expected_etag = format!("\"v1-{}\"", blake3::hash(&original).to_hex());
+
+    let service = Service::new(crate::build_router(config(dir.path(), &[])));
+
+    // 1. 96 KiB (> 64 KiB) Range GET with matching `If-Range`: overwrite in-place after response
+    //    headers are established and before consuming the body stream.
+    let mut range_res = TestClient::get("http://localhost/large_range.bin")
+        .add_header("Accept-Encoding", "identity", true)
+        .add_header("Range", "bytes=16384-114687", true)
+        .add_header("If-Range", &expected_etag, true)
+        .send(&service)
+        .await;
+    assert_eq!(range_res.status_code, Some(StatusCode::PARTIAL_CONTENT));
+    assert_eq!(range_res.headers()["etag"], expected_etag);
+
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&vec![b'z'; 131_072])
+        .unwrap();
+
+    let range_bytes = range_res.take_bytes(None).await.unwrap();
+    assert_eq!(range_bytes.as_ref(), &original[16_384..=114_687]);
+
+    // 2. Restore `original`, test mismatched `If-Range` fallback to full 200 OK (> 64 KiB) and
+    //    conditional `If-None-Match` miss when overwritten after headers are sent.
+    fs::write(&path, &original).unwrap();
+    let mut fallback_res = TestClient::get("http://localhost/large_range.bin")
+        .add_header("Accept-Encoding", "identity", true)
+        .add_header("Range", "bytes=0-31", true)
+        .add_header("If-Range", "\"v1-stale\"", true)
+        .add_header("If-None-Match", "\"v1-stale\"", true)
+        .send(&service)
+        .await;
+    assert_eq!(fallback_res.status_code, Some(StatusCode::OK));
+    assert_eq!(fallback_res.headers()["etag"], expected_etag);
+
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&vec![b'y'; 131_072])
+        .unwrap();
+
+    let full_bytes = fallback_res.take_bytes(None).await.unwrap();
+    assert_eq!(full_bytes.as_ref(), original.as_slice());
+}
+
+#[tokio::test]
+async fn snapshot_temp_file_failure_omits_strong_etag_and_evaluates_unverified_preconditions() {
+    let dir = TestDir::new();
+    let path = dir.path().join("degraded.bin");
+    let payload = vec![b'x'; 131_072];
+    fs::write(&path, &payload).unwrap();
+    let mtime_2025_ms = 1_735_689_600_000_u64;
+    #[cfg(windows)]
+    set_times(&path, Some(mtime_2025_ms), None, None).unwrap();
+    #[cfg(not(windows))]
+    set_mtime(&path, mtime_2025_ms).unwrap();
+
+    let would_be_etag = format!("\"v1-{}\"", blake3::hash(&payload).to_hex());
+    let _fail_guard = SnapshotFailHookGuard::install(&path);
+    let service = Service::new(crate::build_router(config(dir.path(), &["-e"])));
+
+    // 1. Plain >64 KiB GET degrades to Unverified: 200 OK without strong ETag.
+    let mut plain = TestClient::get("http://localhost/degraded.bin")
+        .send(&service)
+        .await;
+    assert_eq!(plain.status_code, Some(StatusCode::OK));
+    assert!(!plain.headers().contains_key("etag"));
+    assert_eq!(
+        plain.take_bytes(None).await.unwrap().as_ref(),
+        payload.as_slice()
+    );
+
+    // 2. Conditional `If-None-Match` with the hash ETag must NOT emit a false 304, while `If-Match`
+    //    with a specific strong ETag fails closed with 412.
+    let inm = TestClient::get("http://localhost/degraded.bin")
+        .add_header("If-None-Match", &would_be_etag, true)
+        .send(&service)
+        .await;
+    assert_eq!(inm.status_code, Some(StatusCode::OK));
+    assert!(!inm.headers().contains_key("etag"));
+
+    let im = TestClient::get("http://localhost/degraded.bin")
+        .add_header("If-Match", &would_be_etag, true)
+        .send(&service)
+        .await;
+    assert_eq!(im.status_code, Some(StatusCode::PRECONDITION_FAILED));
+
+    // 3. `If-Range` with a strong tag on an unverified response falls back to 200 OK without ETag,
+    //    while plain `Range` serves 206 without ETag and enforces `If-Unmodified-Since`.
+    let if_range = TestClient::get("http://localhost/degraded.bin")
+        .add_header("Range", "bytes=0-63", true)
+        .add_header("If-Range", &would_be_etag, true)
+        .send(&service)
+        .await;
+    assert_eq!(if_range.status_code, Some(StatusCode::OK));
+    assert!(!if_range.headers().contains_key("etag"));
+
+    let mut range_ok = TestClient::get("http://localhost/degraded.bin")
+        .add_header("Range", "bytes=0-63", true)
+        .add_header("If-Unmodified-Since", "Wed, 01 Jan 2031 00:00:00 GMT", true)
+        .send(&service)
+        .await;
+    assert_eq!(range_ok.status_code, Some(StatusCode::PARTIAL_CONTENT));
+    assert!(!range_ok.headers().contains_key("etag"));
+    assert_eq!(
+        range_ok.take_bytes(None).await.unwrap().as_ref(),
+        &payload[..64]
+    );
+
+    let range_stale_ius = TestClient::get("http://localhost/degraded.bin")
+        .add_header("Range", "bytes=0-63", true)
+        .add_header("If-Unmodified-Since", "Wed, 01 Jan 2020 00:00:00 GMT", true)
+        .send(&service)
+        .await;
+    assert_eq!(
+        range_stale_ius.status_code,
+        Some(StatusCode::PRECONDITION_FAILED)
+    );
 }

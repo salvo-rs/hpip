@@ -18,7 +18,7 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
         select_head_snapshot,
         |work_req, work_config, mut selected| {
             if let Ok(opened) = &mut selected {
-                opened.finalize_unlocked(work_req, work_config);
+                opened.finalize_unlocked(work_req, work_config, false);
             }
             selected
         },

@@ -1,11 +1,11 @@
 use std::fs::{File, Metadata};
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
 use salvo::hyper::body::Bytes;
 
 use super::file::is_device;
-use super::os::HandleStamp;
+use super::os::{HandleStamp, open_anonymous_temp_file};
 use crate::encoding::MAX_ENCODING_SIZE;
 
 /// Maximum regular-file size eligible for snapshot digest verification.
@@ -14,6 +14,21 @@ pub const MAX_VERIFIED_FILE_SIZE: u64 = MAX_ENCODING_SIZE;
 /// Small verified files retain their exact hashed snapshot bytes in memory so
 /// identity `GET` and `Range` serve the exact bytes covered by the strong `ETag`.
 pub const INLINE_VERIFIED_LIMIT: u64 = 64 * 1024;
+
+/// Outcome of materializing an immutable body snapshot against a prior `VerifiedContent`.
+#[derive(Debug)]
+pub enum BodySnapshotOutcome {
+    Ready(VerifiedBodySnapshot),
+    Unavailable,
+    SourceMutated,
+}
+/// Identity `GET` and `206 Partial Content` responses only emit a strong `ETag`
+/// when their body stream reads from an immutable `VerifiedBodySnapshot`.
+#[derive(Debug)]
+pub enum VerifiedBodySnapshot {
+    Inline(Bytes),
+    TempFile(File),
+}
 
 #[derive(Debug, Clone)]
 pub struct VerifiedContent {
@@ -54,6 +69,71 @@ impl VerifiedContent {
             && before.same_data_metadata(&after)
             && hash == self.hash
     }
+
+    /// Materialize an immutable body snapshot (`Inline` for `<= 64 KiB` or an
+    /// anonymous/delete-on-close `TempFile` for `> 64 KiB`) while confirming that
+    /// the copied bytes hash to `self.hash`.
+    pub fn materialize_temp_snapshot(
+        &self,
+        file: &mut File,
+        snapshot_base_dir: &Path,
+    ) -> BodySnapshotOutcome {
+        if let Some(bytes) = &self.inline_bytes {
+            return BodySnapshotOutcome::Ready(VerifiedBodySnapshot::Inline(bytes.clone()));
+        }
+        let Ok(before) = HandleStamp::from_open_file(file) else {
+            return BodySnapshotOutcome::SourceMutated;
+        };
+        if !before.same_file_identity(&self.stamp) || before.len != self.len {
+            return BodySnapshotOutcome::SourceMutated;
+        }
+        let Ok(mut snap) = open_anonymous_temp_file(snapshot_base_dir) else {
+            return BodySnapshotOutcome::Unavailable;
+        };
+        if file.rewind().is_err() {
+            return BodySnapshotOutcome::Unavailable;
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut total = 0_u64;
+        let mut chunk = [0_u8; 64 * 1024];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    total += read as u64;
+                    if total > self.len {
+                        let _ = file.rewind();
+                        return BodySnapshotOutcome::SourceMutated;
+                    }
+                    hasher.update(&chunk[..read]);
+                    if snap.write_all(&chunk[..read]).is_err() {
+                        let _ = file.rewind();
+                        return BodySnapshotOutcome::Unavailable;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = file.rewind();
+                    return BodySnapshotOutcome::Unavailable;
+                }
+            }
+        }
+        let _ = file.rewind();
+        let Ok(after) = HandleStamp::from_open_file(file) else {
+            return BodySnapshotOutcome::SourceMutated;
+        };
+        if total != self.len
+            || !after.same_file_identity(&self.stamp)
+            || !before.same_data_metadata(&after)
+            || hasher.finalize() != self.hash
+        {
+            return BodySnapshotOutcome::SourceMutated;
+        }
+        if snap.flush().is_err() || snap.rewind().is_err() {
+            return BodySnapshotOutcome::Unavailable;
+        }
+        BodySnapshotOutcome::Ready(VerifiedBodySnapshot::TempFile(snap))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -79,78 +159,125 @@ impl ContentVersion {
         self.verified().map(VerifiedContent::quoted_strong_etag)
     }
 
-    /// Compute a verified content version from an already-opened file handle.
-    /// Never reads or seeks special/device files or directories.
+    /// Compute a verified content version from an already-opened file handle
+    /// without allocating a temporary body snapshot file (`HEAD`, `PROPFIND`,
+    /// `WriteConditions`, and conditional/compressed short-circuits).
     pub fn from_open_file(file: &mut File, metadata: &Metadata) -> io::Result<Self> {
+        Self::from_open_file_with_snapshot(file, metadata, None).map(|(version, _)| version)
+    }
+
+    /// Compute a verified content version and, when `snapshot_base_dir` is `Some`,
+    /// capture an immutable body snapshot (`Inline` for `<= 64 KiB` or an anonymous /
+    /// delete-on-close `TempFile` for `> 64 KiB`) in the same read pass.
+    /// If `snapshot_base_dir` is `Some` on a `> 64 KiB` file and the temporary
+    /// snapshot file cannot be created or written, degrades cleanly to `Unverified`.
+    pub fn from_open_file_with_snapshot(
+        file: &mut File,
+        metadata: &Metadata,
+        snapshot_base_dir: Option<&Path>,
+    ) -> io::Result<(Self, Option<VerifiedBodySnapshot>)> {
         if !metadata.is_file()
             || is_device(&metadata.file_type())
             || metadata.len() >= MAX_VERIFIED_FILE_SIZE
         {
-            return Ok(Self::Unverified);
+            return Ok((Self::Unverified, None));
         }
 
         for _ in 0..2 {
             let stamp_before = HandleStamp::from_open_file(file)?;
             if stamp_before.len >= MAX_VERIFIED_FILE_SIZE {
                 file.rewind()?;
-                return Ok(Self::Unverified);
+                return Ok((Self::Unverified, None));
             }
             let within_coarse_window = stamp_before.is_within_coarse_window();
             file.rewind()?;
 
-            let (hash, bytes_read, inline_bytes) = if stamp_before.len <= INLINE_VERIFIED_LIMIT {
-                let cap = (stamp_before.len as usize).min(INLINE_VERIFIED_LIMIT as usize);
-                let mut buf = Vec::with_capacity(cap);
-                let read_result = (&mut *file)
-                    .take(INLINE_VERIFIED_LIMIT + 1)
-                    .read_to_end(&mut buf);
-                if let Err(err) = read_result {
-                    let _ = file.rewind();
-                    return Err(err);
-                }
-                let len = buf.len() as u64;
-                let hash = blake3::hash(&buf);
-                let inline = (len <= INLINE_VERIFIED_LIMIT).then(|| Bytes::from(buf));
-                (hash, len, inline)
-            } else {
-                let mut hasher = blake3::Hasher::new();
-                let mut total = 0_u64;
-                let mut chunk = vec![0_u8; 64 * 1024];
-                loop {
-                    match file.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(read) => {
-                            hasher.update(&chunk[..read]);
-                            total += read as u64;
-                            if total > stamp_before.len {
-                                break;
+            let (hash, bytes_read, inline_bytes, mut snap_file) =
+                if stamp_before.len <= INLINE_VERIFIED_LIMIT {
+                    let cap = (stamp_before.len as usize).min(INLINE_VERIFIED_LIMIT as usize);
+                    let mut buf = Vec::with_capacity(cap);
+                    let read_result = (&mut *file)
+                        .take(INLINE_VERIFIED_LIMIT + 1)
+                        .read_to_end(&mut buf);
+                    if let Err(err) = read_result {
+                        let _ = file.rewind();
+                        return Err(err);
+                    }
+                    let len = buf.len() as u64;
+                    let hash = blake3::hash(&buf);
+                    let inline = (len <= INLINE_VERIFIED_LIMIT).then(|| Bytes::from(buf));
+                    (hash, len, inline, None)
+                } else {
+                    let mut snap = match snapshot_base_dir {
+                        Some(base_dir) => match open_anonymous_temp_file(base_dir) {
+                            Ok(temp) => Some(temp),
+                            Err(_) => {
+                                let _ = file.rewind();
+                                return Ok((Self::Unverified, None));
+                            }
+                        },
+                        None => None,
+                    };
+                    let mut hasher = blake3::Hasher::new();
+                    let mut total = 0_u64;
+                    let mut chunk = vec![0_u8; 64 * 1024];
+                    loop {
+                        match file.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(read) => {
+                                hasher.update(&chunk[..read]);
+                                total += read as u64;
+                                if total > stamp_before.len {
+                                    break;
+                                }
+                                if let Some(temp) = snap.as_mut()
+                                    && temp.write_all(&chunk[..read]).is_err()
+                                {
+                                    let _ = file.rewind();
+                                    return Ok((Self::Unverified, None));
+                                }
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(err) => {
+                                let _ = file.rewind();
+                                return Err(err);
                             }
                         }
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) => {
-                            let _ = file.rewind();
-                            return Err(err);
-                        }
                     }
-                }
-                (hasher.finalize(), total, None)
-            };
+                    (hasher.finalize(), total, None, snap)
+                };
 
             file.rewind()?;
             let stamp_mid = HandleStamp::from_open_file(file)?;
             if bytes_read != stamp_before.len || stamp_before != stamp_mid {
                 continue;
             }
+            if let Some(temp) = snap_file.as_mut()
+                && (temp.flush().is_err() || temp.rewind().is_err())
+            {
+                return Ok((Self::Unverified, None));
+            }
+            let make_body_snapshot = |inline: &Option<Bytes>, snap: Option<File>| {
+                if let Some(temp) = snap {
+                    Some(VerifiedBodySnapshot::TempFile(temp))
+                } else {
+                    snapshot_base_dir.and_then(|_| inline.clone().map(VerifiedBodySnapshot::Inline))
+                }
+            };
             // Static files already outside the coarse clock tick window before Pass 1
             // started need only one read pass once `stamp_before == stamp_mid`; freshly
             // modified files run Pass 2 even if Pass 1 itself took longer than 100 ms.
             if !within_coarse_window {
-                return Ok(Self::Verified(VerifiedContent {
-                    hash,
-                    len: bytes_read,
-                    stamp: stamp_mid,
-                    inline_bytes,
-                }));
+                let body_snapshot = make_body_snapshot(&inline_bytes, snap_file);
+                return Ok((
+                    Self::Verified(VerifiedContent {
+                        hash,
+                        len: bytes_read,
+                        stamp: stamp_mid,
+                        inline_bytes,
+                    }),
+                    body_snapshot,
+                ));
             }
             let (confirm_hash, confirm_len) = hash_open_file_bounded(file, bytes_read)?;
             let stamp_after = HandleStamp::from_open_file(file)?;
@@ -159,17 +286,21 @@ impl ContentVersion {
                 && stamp_after.same_file_identity(&stamp_before)
                 && stamp_after.same_data_metadata(&stamp_before)
             {
-                return Ok(Self::Verified(VerifiedContent {
-                    hash,
-                    len: bytes_read,
-                    stamp: stamp_after,
-                    inline_bytes,
-                }));
+                let body_snapshot = make_body_snapshot(&inline_bytes, snap_file);
+                return Ok((
+                    Self::Verified(VerifiedContent {
+                        hash,
+                        len: bytes_read,
+                        stamp: stamp_after,
+                        inline_bytes,
+                    }),
+                    body_snapshot,
+                ));
             }
         }
 
         file.rewind()?;
-        Ok(Self::Unverified)
+        Ok((Self::Unverified, None))
     }
 }
 

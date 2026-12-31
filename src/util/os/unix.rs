@@ -107,6 +107,42 @@ impl HandleStamp {
     }
 }
 
+/// Create an anonymous read/write temporary file (`0600`) inside `base_dir`,
+/// unlinking its directory entry immediately so zero orphan files can outlive
+/// the returned file descriptor.
+pub fn open_anonymous_temp_file(base_dir: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::create_dir_all(base_dir)?;
+    for _ in 0..4 {
+        let mut rnd = [0_u8; 16];
+        getrandom::fill(&mut rnd)
+            .map_err(|err| io::Error::other(format!("getrandom failed: {err}")))?;
+        let candidate = base_dir.join(format!(".hpip-snap-{:032x}.tmp", u128::from_le_bytes(rnd)));
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                if let Err(err) = fs::remove_file(&candidate) {
+                    drop(file);
+                    return Err(err);
+                }
+                return Ok(file);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique snapshot temporary file",
+    ))
+}
+
 /// Check if file is marked executable
 pub fn file_executable(meta: &Metadata) -> bool {
     (meta.permissions().mode() & 0o111) != 0
