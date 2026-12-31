@@ -1,8 +1,35 @@
 use std::ffi::OsStr;
-use std::fs::{File, FileType, Metadata};
+use std::fs::{File, FileType, Metadata, OpenOptions};
 use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::str;
+
+/// Open a path for reading without stalling on a writerless Unix FIFO, clearing
+/// `O_NONBLOCK` once opened so regular file reads remain blocking.
+pub fn open_read_nonblocking(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let source = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // The owned descriptor is valid for both fcntl calls. No other
+        // descriptor or thread can change its flags during construction.
+        let flags = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(source.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) }
+                < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(source)
+}
 
 /// Check if a path refers to a file (including Unix devices and Windows symlinks).
 pub fn is_actually_file<P: AsRef<Path>>(tp: &FileType, p: P) -> bool {
@@ -137,27 +164,33 @@ pub fn file_icon_suffix_with_metadata(
     }
 }
 
+/// Return the configured override or extension-inferred MIME type without touching disk,
+/// or `None` when content sniffing is required.
+pub fn guess_mime_type_from_extension(
+    req_p: &Path,
+    overrides: &std::collections::BTreeMap<std::ffi::OsString, String>,
+) -> Option<String> {
+    let ext = req_p.extension().unwrap_or(OsStr::new(""));
+    if let Some(override_mime) = overrides.get(ext) {
+        return Some(override_mime.clone());
+    }
+    mime_infer::from_last_extension(req_p)
+        .first_raw()
+        .map(str::to_owned)
+}
+
 /// Guess MIME type for a file, with override support.
 pub fn guess_mime_type(
     req_p: &Path,
     overrides: &std::collections::BTreeMap<std::ffi::OsString, String>,
 ) -> String {
-    let ext = req_p.extension().unwrap_or(OsStr::new(""));
-
-    if let Some(override_mime) = overrides.get(ext) {
-        return override_mime.clone();
-    }
-
-    mime_infer::from_last_extension(req_p)
-        .first_raw()
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if file_binary(req_p) {
-                "application/octet-stream".to_string()
-            } else {
-                "text/plain".to_string()
-            }
-        })
+    guess_mime_type_from_extension(req_p, overrides).unwrap_or_else(|| {
+        if file_binary(req_p) {
+            "application/octet-stream".to_string()
+        } else {
+            "text/plain".to_string()
+        }
+    })
 }
 
 /// Like `guess_mime_type`, reusing already-queried file metadata when sniffing is needed.
@@ -166,22 +199,13 @@ pub fn guess_mime_type_with_metadata(
     metadata: &Metadata,
     overrides: &std::collections::BTreeMap<std::ffi::OsString, String>,
 ) -> String {
-    let ext = req_p.extension().unwrap_or(OsStr::new(""));
-
-    if let Some(override_mime) = overrides.get(ext) {
-        return override_mime.clone();
-    }
-
-    mime_infer::from_last_extension(req_p)
-        .first_raw()
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if file_binary_with_metadata(req_p, metadata) {
-                "application/octet-stream".to_string()
-            } else {
-                "text/plain".to_string()
-            }
-        })
+    guess_mime_type_from_extension(req_p, overrides).unwrap_or_else(|| {
+        if file_binary_with_metadata(req_p, metadata) {
+            "application/octet-stream".to_string()
+        } else {
+            "text/plain".to_string()
+        }
+    })
 }
 
 /// Like `guess_mime_type_with_metadata`, sampling directly from an already-opened
@@ -192,14 +216,8 @@ pub fn guess_mime_type_open_file(
     metadata: &Metadata,
     overrides: &std::collections::BTreeMap<std::ffi::OsString, String>,
 ) -> io::Result<String> {
-    let ext = req_p.extension().unwrap_or(OsStr::new(""));
-
-    if let Some(override_mime) = overrides.get(ext) {
-        return Ok(override_mime.clone());
-    }
-
-    if let Some(inferred) = mime_infer::from_last_extension(req_p).first_raw() {
-        return Ok(inferred.to_owned());
+    if let Some(known) = guess_mime_type_from_extension(req_p, overrides) {
+        return Ok(known);
     }
 
     Ok(if file_binary_open_file(file, metadata)? {

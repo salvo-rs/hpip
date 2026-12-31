@@ -22,21 +22,25 @@ enum GetSnapshot {
 #[handler]
 pub async fn handle_get(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let config = depot.get_typed::<Arc<AppConfig>>().unwrap().clone();
-    let snapshot =
-        match super::read_snapshot::run_then(req, &config, select_get_snapshot, |mut snapshot| {
+    let snapshot = match super::read_snapshot::run_then(
+        req,
+        &config,
+        select_get_snapshot,
+        |work_req, work_config, mut snapshot| {
             if let GetSnapshot::File(opened) = &mut snapshot {
-                opened.compute_version();
+                opened.finalize_unlocked(work_req, work_config);
             }
             snapshot
-        })
-        .await
-        {
-            Ok(snapshot) => snapshot,
-            Err(status) => {
-                res.status_code(status);
-                return;
-            }
-        };
+        },
+    )
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(status) => {
+            res.status_code(status);
+            return;
+        }
+    };
     match snapshot {
         GetSnapshot::Response(response) => *res = response,
         GetSnapshot::Json => {
@@ -92,16 +96,23 @@ fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapsho
         handle_invalid_url(req, &mut res, config);
         return GetSnapshot::Response(res);
     }
-    match super::representation::select(req, config, &path) {
-        super::representation::Representation::Json => return GetSnapshot::Json,
-        super::representation::Representation::Archive(kind, media) => {
-            return GetSnapshot::Archive(kind, media);
-        }
-        super::representation::Representation::NotAcceptable => {
+    match super::representation::select_pre_open(req, config, &path, symlink) {
+        super::representation::PreOpenRepresentation::Resolved(
+            super::representation::Representation::Json,
+        ) => return GetSnapshot::Json,
+        super::representation::PreOpenRepresentation::Resolved(
+            super::representation::Representation::Archive(kind, media),
+        ) => return GetSnapshot::Archive(kind, media),
+        super::representation::PreOpenRepresentation::Resolved(
+            super::representation::Representation::NotAcceptable,
+        ) => {
             res.status_code(StatusCode::NOT_ACCEPTABLE);
             return GetSnapshot::Response(res);
         }
-        super::representation::Representation::File => {}
+        super::representation::PreOpenRepresentation::Resolved(
+            super::representation::Representation::File,
+        )
+        | super::representation::PreOpenRepresentation::NeedsOpenFile => {}
     }
     if !path.exists()
         && path.extension().is_none()
@@ -297,20 +308,18 @@ fn handle_nonexistent_get(
 
 const INLINE_IDENTITY_LIMIT: u64 = 64 * 1024;
 
-async fn serve_open_file(
+pub(super) async fn serve_open_file(
     req: &mut Request,
     res: &mut Response,
     config: &Arc<AppConfig>,
-    mut opened: super::read_snapshot::OpenedFile,
+    opened: super::read_snapshot::OpenedFile,
 ) {
-    if opened.version.is_none() {
-        opened.compute_version();
-    }
     let req_p = opened.path.as_path();
     let mut metadata = opened.metadata;
     let mut file = tokio::fs::File::from_std(opened.source);
     let mime_type = opened.mime;
-    let mut version = opened.version.unwrap_or_default();
+    let mut version = opened.version;
+    let precomputed_encoding = opened.encoding_candidate;
     let mut mutated_mid_request = false;
     let remote = req.remote_addr().to_string();
 
@@ -320,7 +329,10 @@ async fn serve_open_file(
         ContentVersion::Unverified => file_length(&metadata, &req_p),
     };
     let encoding = match &version {
-        ContentVersion::Verified(_) => file_encoding_candidate(req, config, req_p, flen),
+        ContentVersion::Verified(_) => precomputed_encoding
+            .as_ref()
+            .map(|(enc, _)| *enc)
+            .or_else(|| file_encoding_candidate(req, config, req_p, flen)),
         ContentVersion::Unverified => None,
     };
     let identity_allowed =
@@ -344,7 +356,7 @@ async fn serve_open_file(
     {
         if let ContentVersion::Verified(verified) = &version
             && verified.inline_bytes.is_none()
-            && HandleStamp::from_tokio_file(&file).await.ok() != Some(verified.stamp)
+            && !verify_tokio_file_still_matches(config, &file, verified).await
         {
             version = ContentVersion::Unverified;
             mutated_mid_request = true;
@@ -361,7 +373,12 @@ async fn serve_open_file(
         };
         if range_ok {
             let blocked = if mutated_mid_request || quoted_etag.is_none() {
-                crate::http_cache::unverified_file_preconditions(req, res)
+                crate::http_cache::unverified_file_preconditions(
+                    req,
+                    res,
+                    Some(modified),
+                    mutated_mid_request,
+                )
             } else {
                 crate::http_cache::preconditions(req, res, quoted_etag.as_deref(), modified)
             };
@@ -401,7 +418,24 @@ async fn serve_open_file(
 
     // Check if we should try encoding
     if let (Some(encoding), Some(verified)) = (encoding, version.verified().cloned()) {
-        match encoded_file_job(config, &file, req_p, &verified, encoding, &remote).await {
+        let outcome = match precomputed_encoding {
+            Some((cand_enc, EncodedLookup::Hit(encoded))) if cand_enc == encoding => {
+                config.metrics.record_encoded_cache_fs_hit();
+                EncodedOutcome::Encoded(encoded)
+            }
+            Some((cand_enc, EncodedLookup::Negative)) if cand_enc == encoding => {
+                config.metrics.record_encoded_cache_fs_negative_hit();
+                EncodedOutcome::NotEncoded
+            }
+            Some((cand_enc, EncodedLookup::SourceMutated)) if cand_enc == encoding => {
+                config.metrics.record_encoded_cache_fs_miss();
+                EncodedOutcome::SourceMutated
+            }
+            Some((_, EncodedLookup::Miss)) | Some(_) | None => {
+                cold_encoded_file_job(config, &file, req_p, &verified, encoding, &remote).await
+            }
+        };
+        match outcome {
             EncodedOutcome::Encoded(encoded) => {
                 let response_etag = format!("\"{}\"", encoded.etag);
                 if crate::http_cache::preconditions(req, res, Some(&response_etag), modified) {
@@ -456,7 +490,7 @@ async fn serve_open_file(
     }
     if let ContentVersion::Verified(verified) = &version
         && verified.inline_bytes.is_none()
-        && HandleStamp::from_tokio_file(&file).await.ok() != Some(verified.stamp)
+        && !verify_tokio_file_still_matches(config, &file, verified).await
     {
         version = ContentVersion::Unverified;
         mutated_mid_request = true;
@@ -469,7 +503,12 @@ async fn serve_open_file(
 
     let quoted_etag = version.quoted_strong_etag();
     let blocked = if mutated_mid_request || quoted_etag.is_none() {
-        crate::http_cache::unverified_file_preconditions(req, res)
+        crate::http_cache::unverified_file_preconditions(
+            req,
+            res,
+            Some(modified),
+            mutated_mid_request,
+        )
     } else {
         crate::http_cache::preconditions(req, res, quoted_etag.as_deref(), modified)
     };
@@ -576,15 +615,53 @@ pub(super) enum EncodedOutcome {
     SourceMutated,
 }
 
-/// Inspect the verified content-digest cache for an already-compressed representation,
-/// re-verifying `source` before reusing any cached hit or negative entry.
-pub(super) fn cached_file_encoding(
+/// Confirm that an open async file handle still corresponds to `verified`.
+/// Link-count / permission `st_ctime` changes (such as `unlink` or `rename`
+/// replacing the path while `file` is open) re-verify content bytes on the
+/// bounded `read_snapshot_jobs` pool instead of running blocking I/O on Tokio's
+/// async executor or falsely invalidating an unchanged open snapshot.
+pub(super) async fn verify_tokio_file_still_matches(
+    config: &Arc<AppConfig>,
+    file: &tokio::fs::File,
+    verified: &VerifiedContent,
+) -> bool {
+    let Ok(current) = HandleStamp::from_tokio_file(file).await else {
+        return false;
+    };
+    if !current.same_data_metadata(&verified.stamp) {
+        return false;
+    }
+    if current == verified.stamp && !verified.stamp.is_within_coarse_window() {
+        return true;
+    }
+    let Ok(cloned) = file.try_clone().await else {
+        return false;
+    };
+    let mut std_file = cloned.into_std().await;
+    let verified_clone = verified.clone();
+    let Some(job) = config
+        .spawn_read_snapshot(move || verified_clone.matches_open_file(&mut std_file))
+        .await
+    else {
+        return false;
+    };
+    job.await.unwrap_or(false)
+}
+
+/// Inspect the verified content-digest cache on the `read_snapshot_jobs` worker
+/// immediately after `OpenedFile::finalize_unlocked` computed `verified`.
+/// Skips re-hashing `source` when the handle stamp is unchanged outside the
+/// coarse clock tick window, avoiding a redundant full-file read on warm hits.
+pub(super) fn warm_cached_file_encoding(
     config: &AppConfig,
     source: &mut std::fs::File,
     verified: &VerifiedContent,
     encoding: EncodingType,
 ) -> EncodedLookup {
-    if HandleStamp::from_open_file(source).ok() != Some(verified.stamp) {
+    let Ok(current) = HandleStamp::from_open_file(source) else {
+        return EncodedLookup::SourceMutated;
+    };
+    if !current.same_data_metadata(&verified.stamp) {
         return EncodedLookup::SourceMutated;
     }
     let cache_key = config.cache_key(verified.hash, encoding);
@@ -609,7 +686,9 @@ pub(super) fn cached_file_encoding(
     let Some(entry) = entry else {
         return EncodedLookup::Miss;
     };
-    if !verified.matches_open_file(source) {
+    if (current != verified.stamp || verified.stamp.is_within_coarse_window())
+        && !verified.matches_open_file(source)
+    {
         return EncodedLookup::SourceMutated;
     }
     match entry {
@@ -624,7 +703,8 @@ pub(super) fn cached_file_encoding(
     }
 }
 
-pub(super) async fn encoded_file_job(
+/// Run cold file compression exclusively on the bounded, shutdown-drained `encode_jobs` pool.
+pub(super) async fn cold_encoded_file_job(
     config: &Arc<AppConfig>,
     source: &tokio::fs::File,
     path: &Path,
@@ -637,33 +717,6 @@ pub(super) async fn encoded_file_job(
         return EncodedOutcome::NotEncoded;
     };
     let mut std_source = cloned.into_std().await;
-    let lookup_config = config.clone();
-    let lookup_verified = verified.clone();
-    let Ok((mut std_source, lookup)) = tokio::task::spawn_blocking(move || {
-        let lookup =
-            cached_file_encoding(&lookup_config, &mut std_source, &lookup_verified, encoding);
-        (std_source, lookup)
-    })
-    .await
-    else {
-        config.metrics.record_encoded_cache_fs_miss();
-        return EncodedOutcome::NotEncoded;
-    };
-    match lookup {
-        EncodedLookup::Hit(encoded) => {
-            config.metrics.record_encoded_cache_fs_hit();
-            return EncodedOutcome::Encoded(encoded);
-        }
-        EncodedLookup::Negative => {
-            config.metrics.record_encoded_cache_fs_negative_hit();
-            return EncodedOutcome::NotEncoded;
-        }
-        EncodedLookup::SourceMutated => {
-            config.metrics.record_encoded_cache_fs_miss();
-            return EncodedOutcome::SourceMutated;
-        }
-        EncodedLookup::Miss => {}
-    }
     let work_config = config.clone();
     let path = path.to_path_buf();
     let verified = verified.clone();
@@ -695,7 +748,11 @@ fn try_encoded_file(
     encoding: EncodingType,
     remote: &str,
 ) -> EncodedOutcome {
-    if HandleStamp::from_open_file(source).ok() != Some(verified.stamp) {
+    let Ok(entry_stamp) = HandleStamp::from_open_file(source) else {
+        config.metrics.record_encoded_cache_fs_miss();
+        return EncodedOutcome::NotEncoded;
+    };
+    if !entry_stamp.same_data_metadata(&verified.stamp) {
         config.metrics.record_encoded_cache_fs_miss();
         return EncodedOutcome::SourceMutated;
     }
@@ -709,7 +766,11 @@ fn try_encoded_file(
         return EncodedOutcome::NotEncoded;
     };
 
-    if HandleStamp::from_open_file(source).ok() != Some(verified.stamp) {
+    let Ok(gated_stamp) = HandleStamp::from_open_file(source) else {
+        config.metrics.record_encoded_cache_fs_miss();
+        return EncodedOutcome::NotEncoded;
+    };
+    if !gated_stamp.same_data_metadata(&verified.stamp) {
         config.metrics.record_encoded_cache_fs_miss();
         return EncodedOutcome::SourceMutated;
     }
@@ -780,7 +841,7 @@ fn try_encoded_file(
     let Ok(pre_stamp) = HandleStamp::from_open_file(source) else {
         return EncodedOutcome::NotEncoded;
     };
-    if pre_stamp != verified.stamp {
+    if !pre_stamp.same_data_metadata(&verified.stamp) {
         return EncodedOutcome::SourceMutated;
     }
 
@@ -790,8 +851,9 @@ fn try_encoded_file(
         };
         if stats.source_len != verified.len
             || stats.source_hash != verified.hash
-            || pre_stamp != verified.stamp
-            || post_stamp != verified.stamp
+            || !pre_stamp.same_file_identity(&verified.stamp)
+            || !post_stamp.same_file_identity(&verified.stamp)
+            || !pre_stamp.same_data_metadata(&post_stamp)
         {
             return EncodedOutcome::SourceMutated;
         }
@@ -2131,7 +2193,8 @@ mod snapshot_tests {
                     source: opened,
                     metadata,
                     mime: "text/plain".into(),
-                    version: Some(version),
+                    version,
+                    encoding_candidate: None,
                 },
             )
             .await;

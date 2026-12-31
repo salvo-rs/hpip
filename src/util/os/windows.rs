@@ -105,6 +105,38 @@ impl HandleStamp {
     pub async fn from_tokio_file(file: &tokio::fs::File) -> io::Result<Self> {
         Self::from_raw_file(file)
     }
+
+    pub fn same_file_identity(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+
+    /// Compare identity, size, creation time, and modification time while ignoring
+    /// MFT `ChangeTime` updates caused by link/attribute operations on an open handle.
+    pub fn same_data_metadata(&self, other: &Self) -> bool {
+        self.same_file_identity(other)
+            && self.len == other.len
+            && self.creation_time == other.creation_time
+            && self.last_write_time == other.last_write_time
+    }
+
+    /// Returns true when `ChangeTime` is unavailable or recent enough that a subsequent
+    /// write and timestamp restore could share the same filesystem clock tick.
+    pub fn is_within_coarse_window(&self) -> bool {
+        let Some(change_time) = self.change_time else {
+            return true;
+        };
+        if change_time <= 0 {
+            return true;
+        }
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return true;
+        };
+        // Win32 FILETIME epoch (1601-01-01) is 11644473600 seconds before UNIX_EPOCH, in 100ns
+        // units.
+        let now_ticks = (now.as_nanos() / 100).saturating_add(116_444_736_000_000_000);
+        let stamp_ticks = change_time as u128;
+        now_ticks <= stamp_ticks.saturating_add(1_000_000)
+    }
 }
 
 fn is_legacy_unsupported_query(error: &io::Error) -> bool {

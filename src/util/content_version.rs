@@ -32,14 +32,15 @@ impl VerifiedContent {
         format!("\"{}\"", self.strong_etag())
     }
 
-    /// Re-verify that `file` still has the exact handle stamp, byte length, and
-    /// BLAKE3 digest captured by this snapshot, catching in-place writes even when
-    /// timestamps were restored within a single coarse kernel clock tick.
+    /// Re-verify that `file` still refers to the same underlying file object and
+    /// holds the exact byte length and BLAKE3 digest captured by this snapshot.
+    /// Link-count / permission `st_ctime` changes (such as `rename` or `unlink`
+    /// over an open descriptor) are allowed when content bytes match identically.
     pub fn matches_open_file(&self, file: &mut File) -> bool {
         let Ok(before) = HandleStamp::from_open_file(file) else {
             return false;
         };
-        if before != self.stamp || before.len != self.len {
+        if !before.same_file_identity(&self.stamp) || before.len != self.len {
             return false;
         }
         let Ok((hash, bytes_read)) = hash_open_file_bounded(file, self.len) else {
@@ -48,7 +49,10 @@ impl VerifiedContent {
         let Ok(after) = HandleStamp::from_open_file(file) else {
             return false;
         };
-        bytes_read == self.len && after == self.stamp && hash == self.hash
+        bytes_read == self.len
+            && after.same_file_identity(&self.stamp)
+            && before.same_data_metadata(&after)
+            && hash == self.hash
     }
 }
 
@@ -136,9 +140,24 @@ impl ContentVersion {
             if bytes_read != stamp_before.len || stamp_before != stamp_mid {
                 continue;
             }
+            // Static files outside the coarse clock tick window need only one read
+            // pass once `stamp_before == stamp_mid`; freshly modified files run a
+            // confirmation pass to guard against same-tick mid-read mutations.
+            if !stamp_mid.is_within_coarse_window() {
+                return Ok(Self::Verified(VerifiedContent {
+                    hash,
+                    len: bytes_read,
+                    stamp: stamp_mid,
+                    inline_bytes,
+                }));
+            }
             let (confirm_hash, confirm_len) = hash_open_file_bounded(file, bytes_read)?;
             let stamp_after = HandleStamp::from_open_file(file)?;
-            if confirm_len == bytes_read && confirm_hash == hash && stamp_after == stamp_before {
+            if confirm_len == bytes_read
+                && confirm_hash == hash
+                && stamp_after.same_file_identity(&stamp_before)
+                && stamp_after.same_data_metadata(&stamp_before)
+            {
                 return Ok(Self::Verified(VerifiedContent {
                     hash,
                     len: bytes_read,
@@ -185,8 +204,24 @@ pub struct PathValidatorSnapshot {
     pub etag: Option<String>,
 }
 
+/// Query path metadata and only open/hash the file when `compute_etag` is requested.
+pub fn path_metadata_for_conditions(
+    path: &Path,
+    compute_etag: bool,
+) -> io::Result<PathValidatorSnapshot> {
+    if !compute_etag {
+        let metadata = std::fs::metadata(path)?;
+        return Ok(PathValidatorSnapshot {
+            metadata,
+            etag: None,
+        });
+    }
+    path_metadata_and_validator(path)
+}
+
 /// Inspect an existing path's metadata and compute its strong validator when it is
-/// a readable regular file whose snapshot can be verified.
+/// a readable regular file whose snapshot can be verified. Degrades to `etag: None`
+/// if handle identity or content reading is unavailable.
 pub fn path_metadata_and_validator(path: &Path) -> io::Result<PathValidatorSnapshot> {
     let metadata = std::fs::metadata(path)?;
     if !metadata.is_file()
@@ -200,8 +235,15 @@ pub fn path_metadata_and_validator(path: &Path) -> io::Result<PathValidatorSnaps
     }
     match File::open(path) {
         Ok(mut file) => {
-            let file_meta = file.metadata()?;
-            let etag = ContentVersion::from_open_file(&mut file, &file_meta)?.strong_etag();
+            let Ok(file_meta) = file.metadata() else {
+                return Ok(PathValidatorSnapshot {
+                    metadata,
+                    etag: None,
+                });
+            };
+            let etag = ContentVersion::from_open_file(&mut file, &file_meta)
+                .ok()
+                .and_then(|version| version.strong_etag());
             Ok(PathValidatorSnapshot {
                 metadata: file_meta,
                 etag,

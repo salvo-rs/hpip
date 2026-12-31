@@ -72,6 +72,34 @@ impl HandleStamp {
     pub async fn from_tokio_file(file: &tokio::fs::File) -> io::Result<Self> {
         Ok(Self::from_metadata(&file.metadata().await?))
     }
+
+    pub fn same_file_identity(&self, other: &Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+
+    /// Compare identity, size, and modification time while ignoring `st_ctime`
+    /// updates caused by `unlink`, `rename`, `link`, or `chmod` on an open inode.
+    pub fn same_data_metadata(&self, other: &Self) -> bool {
+        self.same_file_identity(other)
+            && self.len == other.len
+            && self.mtime == other.mtime
+            && self.mtime_nsec == other.mtime_nsec
+    }
+
+    /// Returns true when `st_ctime` is recent enough that a subsequent mutation
+    /// and timestamp restore could share the same coarse kernel clock tick.
+    pub fn is_within_coarse_window(&self) -> bool {
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return true;
+        };
+        if self.ctime < 0 || self.ctime_nsec < 0 {
+            return true;
+        }
+        let stamp_ns = u128::from(self.ctime as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u128::from(self.ctime_nsec as u64));
+        now.as_nanos() <= stamp_ns.saturating_add(100_000_000)
+    }
 }
 
 /// Check if file is marked executable

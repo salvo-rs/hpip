@@ -803,8 +803,22 @@ impl WriteConditions {
         Ok(true)
     }
 
+    /// Returns true only when evaluating these conditions requires a specific
+    /// entity-tag comparison rather than existence (`*`) or modification timestamp.
+    pub(crate) fn needs_entity_tag(&self) -> bool {
+        [&self.if_match, &self.if_none_match]
+            .into_iter()
+            .flatten()
+            .any(|value| {
+                matches!(
+                    EntityTagList::parse(value),
+                    Some(EntityTagList::Tags(tags)) if !tags.is_empty()
+                )
+            })
+    }
+
     pub(crate) fn allows_path(&self, path: &Path) -> io::Result<bool> {
-        let snapshot = match super::path_metadata_and_validator(path) {
+        let snapshot = match super::path_metadata_for_conditions(path, self.needs_entity_tag()) {
             Ok(snapshot) => Some(snapshot),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),

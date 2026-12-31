@@ -273,7 +273,7 @@ fn propfind_snapshot_with_guard(
     props: &PropfindVariant,
     ua: Option<&str>,
     depth: Depth,
-    _guard: tokio::sync::OwnedMutexGuard<()>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<Result<Vec<u8>, xml::writer::Error>, Box<Response>> {
     let authority = if depth == Depth::Zero {
         crate::hoops::auth::check_auth_path(req, config, url)
@@ -307,7 +307,105 @@ fn propfind_snapshot_with_guard(
         );
         return Err(Box::new(response));
     }
-    Ok(write_propfind_output(config, url, &path, props, ua, depth))
+    Ok(write_propfind_output(
+        config, url, &path, props, ua, depth, guard,
+    ))
+}
+
+struct PropfindEntrySnapshot {
+    href: String,
+    path: std::path::PathBuf,
+    metadata: Metadata,
+    is_file: bool,
+    win32_attributes: Option<u32>,
+    open_file: Option<fs::File>,
+    content_type: Option<String>,
+    etag: Option<String>,
+}
+
+impl PropfindEntrySnapshot {
+    fn capture_locked(
+        config: &AppConfig,
+        href: String,
+        path: std::path::PathBuf,
+        metadata: Metadata,
+        (wants_getetag, wants_contenttype, wants_win32_attr): (bool, bool, bool),
+    ) -> Self {
+        let is_file = is_actually_file(&metadata.file_type(), &path);
+        let win32_attributes = wants_win32_attr.then(|| win32_file_attributes(&metadata, &path));
+        let known_mime = wants_contenttype
+            .then(|| guess_mime_type_from_extension(&path, &config.mime_type_overrides))
+            .flatten();
+        let need_open_for_etag = wants_getetag
+            && metadata.is_file()
+            && !is_device(&metadata.file_type())
+            && metadata.len() < MAX_VERIFIED_FILE_SIZE;
+        let need_open_for_mime = wants_contenttype
+            && known_mime.is_none()
+            && metadata.is_file()
+            && !is_device(&metadata.file_type())
+            && metadata.len() > 0;
+        let open_file = if need_open_for_etag || need_open_for_mime {
+            open_read_nonblocking(&path).ok()
+        } else {
+            None
+        };
+        let content_type = if !wants_contenttype {
+            None
+        } else if let Some(known) = known_mime {
+            Some(known)
+        } else if !metadata.is_file() || is_device(&metadata.file_type()) {
+            Some("application/octet-stream".to_owned())
+        } else if metadata.len() == 0 {
+            Some("text/plain".to_owned())
+        } else {
+            None
+        };
+        Self {
+            href,
+            path,
+            metadata,
+            is_file,
+            win32_attributes,
+            open_file,
+            content_type,
+            etag: None,
+        }
+    }
+
+    fn finalize_unlocked(
+        &mut self,
+        config: &AppConfig,
+        wants_getetag: bool,
+        wants_contenttype: bool,
+    ) {
+        #[cfg(test)]
+        if self.open_file.is_some() {
+            super::read_snapshot::test_hooks::run_pre_sniff(&self.path);
+        }
+        if wants_contenttype && self.content_type.is_none() {
+            let mime = match self.open_file.as_mut() {
+                Some(file) => guess_mime_type_open_file(
+                    &self.path,
+                    file,
+                    &self.metadata,
+                    &config.mime_type_overrides,
+                )
+                .unwrap_or_else(|_| "application/octet-stream".to_owned()),
+                None => "application/octet-stream".to_owned(),
+            };
+            self.content_type = Some(mime);
+        }
+        if wants_getetag
+            && let Some(mut file) = self.open_file.take()
+            && let Ok(file_meta) = file.metadata()
+        {
+            self.etag = ContentVersion::from_open_file(&mut file, &file_meta)
+                .ok()
+                .and_then(|version| version.strong_etag());
+        }
+        self.open_file = None;
+    }
 }
 
 fn write_propfind_output(
@@ -317,6 +415,7 @@ fn write_propfind_output(
     variant: &PropfindVariant,
     ua: Option<&str>,
     depth: Depth,
+    guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<Vec<u8>, xml::writer::Error> {
     // Normalize the requested properties once, before visiting any resources.
     let properties = match variant {
@@ -334,34 +433,36 @@ fn write_propfind_output(
     };
     let just_names = matches!(variant, PropfindVariant::PropName);
     let is_allprop = matches!(variant, PropfindVariant::AllProp);
-
-    let mut out = initialise_xml_output_with(crate::util::metadata::MetadataBuffer::new(
-        crate::util::metadata::MAX_METADATA_BYTES,
-    ))?;
-
-    // Build namespace-aware start element
-    let mut start = XmlWEvent::start_element("D:multistatus")
-        .ns(WEBDAV_XML_NAMESPACES[0].0, WEBDAV_XML_NAMESPACES[0].1);
-    for &(prefix, namespace) in &WEBDAV_XML_NAMESPACES[1..] {
-        start = start.ns(prefix, namespace);
-    }
-    out.write(start)?;
+    let wants_getetag = !just_names
+        && props.iter().any(|prop| {
+            prop.namespace == Some(WEBDAV_XML_NAMESPACE_DAV.1) && prop.local_name == "getetag"
+        });
+    let wants_contenttype = !just_names
+        && props.iter().any(|prop| {
+            prop.namespace == Some(WEBDAV_XML_NAMESPACE_DAV.1)
+                && prop.local_name == "getcontenttype"
+        });
+    let wants_win32_attr = !just_names
+        && props.iter().any(|prop| {
+            prop.namespace == Some(WEBDAV_XML_NAMESPACE_MICROSOFT.1)
+                && prop.local_name == "Win32FileAttributes"
+        });
+    let capture_flags = (wants_getetag, wants_contenttype, wants_win32_attr);
 
     let meta = path.metadata()?;
-
-    write_propfind_response(
+    let is_dir = meta.is_dir();
+    let mut snapshots = vec![PropfindEntrySnapshot::capture_locked(
         config,
-        &mut out,
-        url,
-        path,
-        &meta,
-        &props,
-        (just_names, is_allprop),
-    )?;
+        url.to_owned(),
+        path.to_path_buf(),
+        meta,
+        capture_flags,
+    )];
 
     // The request handler only accepts Depth 0 and 1. Visit direct children
-    // once and let the filesystem resolve each link independently.
-    if meta.is_dir() && depth == Depth::One {
+    // once and pin open handles while holding the namespace lock, then release
+    // `mutation_lock` before reading/hashing file bytes or rendering XML.
+    if is_dir && depth == Depth::One {
         let mut href = url.to_string();
         if !href.ends_with('/') {
             href.push('/');
@@ -398,16 +499,33 @@ fn write_propfind_output(
                 &name.to_string_lossy(),
                 HREF_SEGMENT,
             ));
-            write_propfind_response(
+            snapshots.push(PropfindEntrySnapshot::capture_locked(
                 config,
-                &mut out,
-                &href,
-                &child,
-                &metadata,
-                &props,
-                (just_names, is_allprop),
-            )?;
+                href.clone(),
+                child,
+                metadata,
+                capture_flags,
+            ));
         }
+    }
+
+    // Release the namespace lock before MIME sampling, BLAKE3 hashing, or XML serialization.
+    drop(guard);
+
+    let mut out = initialise_xml_output_with(crate::util::metadata::MetadataBuffer::new(
+        crate::util::metadata::MAX_METADATA_BYTES,
+    ))?;
+
+    let mut start = XmlWEvent::start_element("D:multistatus")
+        .ns(WEBDAV_XML_NAMESPACES[0].0, WEBDAV_XML_NAMESPACES[0].1);
+    for &(prefix, namespace) in &WEBDAV_XML_NAMESPACES[1..] {
+        start = start.ns(prefix, namespace);
+    }
+    out.write(start)?;
+
+    for mut snapshot in snapshots {
+        snapshot.finalize_unlocked(config, wants_getetag, wants_contenttype);
+        write_propfind_response(&mut out, &snapshot, &props, (just_names, is_allprop))?;
     }
 
     out.write(XmlWEvent::end_element())?;
@@ -415,20 +533,18 @@ fn write_propfind_output(
 }
 
 fn write_propfind_response<W: Write>(
-    config: &AppConfig,
     out: &mut XmlWriter<W>,
-    url: &str,
-    path: &Path,
-    meta: &Metadata,
+    entry: &PropfindEntrySnapshot,
     props: &[XmlName],
     (just_names, is_allprop): (bool, bool),
 ) -> Result<(), xml::writer::Error> {
     out.write(XmlWEvent::start_element("D:response"))?;
 
     out.write(XmlWEvent::start_element("D:href"))?;
-    out.write(XmlWEvent::characters(url))?;
+    out.write(XmlWEvent::characters(&entry.href))?;
     out.write(XmlWEvent::end_element())?;
 
+    let meta = &entry.metadata;
     let mut missing = Vec::new();
     let mut emitted_any = false;
     out.write(XmlWEvent::start_element("D:propstat"))?;
@@ -446,7 +562,7 @@ fn write_propfind_response<W: Write>(
             write_start_prop_element(out, prop)?;
             out.write(XmlWEvent::end_element())?;
             emitted_any = true;
-        } else if write_prop_value(config, out, path, meta, prop)? {
+        } else if write_prop_value(out, entry, prop)? {
             emitted_any = true;
         } else if !is_allprop {
             missing.push(prop);
@@ -485,12 +601,12 @@ fn finish_propstat<W: Write>(
 }
 
 fn write_prop_value<W: Write>(
-    config: &AppConfig,
     out: &mut XmlWriter<W>,
-    path: &Path,
-    meta: &Metadata,
+    entry: &PropfindEntrySnapshot,
     prop: XmlName,
 ) -> Result<bool, xml::writer::Error> {
+    let meta = &entry.metadata;
+    let path = entry.path.as_path();
     if prop.namespace == Some(WEBDAV_XML_NAMESPACE_DAV.1) {
         match prop.local_name {
             "creationdate" => {
@@ -510,19 +626,18 @@ fn write_prop_value<W: Write>(
                 out.write(XmlWEvent::characters(&file_length(meta, &path).to_string()))?;
             }
             "getcontenttype" => {
+                let mime = entry
+                    .content_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream");
                 out.write(XmlWEvent::start_element((
                     WEBDAV_XML_NAMESPACE_DAV.0,
                     "getcontenttype",
                 )))?;
-                out.write(XmlWEvent::characters(&guess_mime_type(
-                    path,
-                    &config.mime_type_overrides,
-                )))?;
+                out.write(XmlWEvent::characters(mime))?;
             }
             "getetag" => {
-                let Ok(Some(etag)) =
-                    path_metadata_and_validator(path).map(|snapshot| snapshot.etag)
-                else {
+                let Some(etag) = entry.etag.as_deref() else {
                     return Ok(false);
                 };
                 out.write(XmlWEvent::start_element((
@@ -545,7 +660,7 @@ fn write_prop_value<W: Write>(
                     WEBDAV_XML_NAMESPACE_DAV.0,
                     "resourcetype",
                 )))?;
-                if !is_actually_file(&meta.file_type(), path) {
+                if !entry.is_file {
                     out.write(XmlWEvent::start_element((
                         WEBDAV_XML_NAMESPACE_DAV.0,
                         "collection",
@@ -567,14 +682,14 @@ fn write_prop_value<W: Write>(
                 ))))?;
             }
             "Win32FileAttributes" => {
+                let attr = entry
+                    .win32_attributes
+                    .unwrap_or_else(|| win32_file_attributes(meta, path));
                 out.write(XmlWEvent::start_element((
                     WEBDAV_XML_NAMESPACE_MICROSOFT.0,
                     "Win32FileAttributes",
                 )))?;
-                out.write(XmlWEvent::characters(&format!(
-                    "{:08x}",
-                    win32_file_attributes(meta, path)
-                )))?;
+                out.write(XmlWEvent::characters(&format!("{attr:08x}")))?;
             }
             "Win32LastAccessTime" => {
                 out.write(XmlWEvent::start_element((

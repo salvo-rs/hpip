@@ -783,3 +783,376 @@ async fn collections_omit_strong_getetag_and_preserve_existence_preconditions() 
         .await;
     assert_eq!(wildcard_match.status_code, Some(StatusCode::MULTI_STATUS));
 }
+
+#[tokio::test]
+async fn link_count_and_path_replacement_ctime_updates_preserve_open_snapshot_etag_and_compression()
+{
+    let dir = TestDir::new();
+    let path = dir.path().join("large.txt");
+    // Exceed INLINE_VERIFIED_LIMIT (64 KiB) so post-snapshot handle stamp and
+    // content verification paths are exercised for identity, Range, HEAD, and gzip.
+    let original = "open-snapshot-compressible-record-0123456789\n".repeat(3_000);
+    let replacement = "replacement-file-at-same-path-abcdefghij\n".repeat(3_500);
+    assert!(original.len() > 128 * 1024);
+
+    let cfg = config(dir.path(), &[]);
+    let service = Service::new(crate::build_router(cfg.clone()));
+
+    // Baseline strong validators before any link/rename activity.
+    fs::write(&path, &original).unwrap();
+    let base_id = TestClient::get("http://localhost/large.txt")
+        .add_header("Accept-Encoding", "identity", true)
+        .send(&service)
+        .await;
+    let expected_id_etag = base_id.headers()["etag"].to_str().unwrap().to_owned();
+
+    let base_gz = TestClient::get("http://localhost/large.txt")
+        .add_header("Accept-Encoding", "gzip", true)
+        .send(&service)
+        .await;
+    let expected_gz_etag = base_gz.headers()["etag"].to_str().unwrap().to_owned();
+
+    // Case 1: Hard-link creation + unlink after snapshot digest updates `st_ctime` / MFT
+    // `ChangeTime` on the open inode without changing a single byte of file content.
+    let fresh_cfg = config(dir.path(), &[]);
+    let fresh_service = Service::new(crate::build_router(fresh_cfg));
+    for mode in ["gzip", "identity", "range", "head-identity", "head-gzip"] {
+        let extra_link = dir.path().join(format!("extra-hardlink-{mode}.txt"));
+        fs::hard_link(&path, &extra_link).unwrap();
+        let unlinked = Arc::new(AtomicBool::new(false));
+        let unlinked_flag = unlinked.clone();
+        let link_to_remove = extra_link.clone();
+        let _hook = PostDigestHookGuard::install(&path, move |_| {
+            if !unlinked_flag.swap(true, Ordering::SeqCst) {
+                fs::remove_file(&link_to_remove).unwrap();
+            }
+        });
+
+        match mode {
+            "gzip" => {
+                let mut res = TestClient::get("http://localhost/large.txt")
+                    .add_header("Accept-Encoding", "gzip", true)
+                    .send(&fresh_service)
+                    .await;
+                assert!(unlinked.load(Ordering::SeqCst));
+                assert_eq!(res.status_code, Some(StatusCode::OK));
+                assert_eq!(res.headers()["content-encoding"], "gzip");
+                assert_eq!(res.headers()["etag"], expected_gz_etag);
+                assert_eq!(
+                    decode_body("gzip", &res.take_bytes(None).await.unwrap()),
+                    original.as_bytes()
+                );
+            }
+            "identity" => {
+                let mut res = TestClient::get("http://localhost/large.txt")
+                    .add_header("Accept-Encoding", "identity", true)
+                    .send(&fresh_service)
+                    .await;
+                assert!(unlinked.load(Ordering::SeqCst));
+                assert_eq!(res.status_code, Some(StatusCode::OK));
+                assert_eq!(res.headers()["etag"], expected_id_etag);
+                assert_eq!(res.take_bytes(None).await.unwrap(), original.as_bytes());
+            }
+            "range" => {
+                let mut res = TestClient::get("http://localhost/large.txt")
+                    .add_header("Accept-Encoding", "identity", true)
+                    .add_header("Range", "bytes=0-31", true)
+                    .add_header("If-Range", &expected_id_etag, true)
+                    .send(&fresh_service)
+                    .await;
+                assert!(unlinked.load(Ordering::SeqCst));
+                assert_eq!(res.status_code, Some(StatusCode::PARTIAL_CONTENT));
+                assert_eq!(res.headers()["etag"], expected_id_etag);
+                assert_eq!(
+                    res.take_bytes(None).await.unwrap().as_ref(),
+                    &original.as_bytes()[..32]
+                );
+            }
+            "head-identity" => {
+                let res = TestClient::head("http://localhost/large.txt")
+                    .add_header("Accept-Encoding", "identity", true)
+                    .send(&fresh_service)
+                    .await;
+                assert!(unlinked.load(Ordering::SeqCst));
+                assert_eq!(res.status_code, Some(StatusCode::OK));
+                assert_eq!(res.headers()["etag"], expected_id_etag);
+            }
+            "head-gzip" => {
+                let res = TestClient::head("http://localhost/large.txt")
+                    .add_header("Accept-Encoding", "gzip", true)
+                    .send(&fresh_service)
+                    .await;
+                assert!(unlinked.load(Ordering::SeqCst));
+                assert_eq!(res.status_code, Some(StatusCode::OK));
+                assert_eq!(res.headers()["content-encoding"], "gzip");
+                assert_eq!(res.headers()["etag"], expected_gz_etag);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Case 2: Path replacement after snapshot digest (`rename` / `unlink` over open handle)
+    // still compresses and serves the pinned original handle with its verified strong ETag.
+    let replace_cfg = config(dir.path(), &[]);
+    let replace_service = Service::new(crate::build_router(replace_cfg));
+    {
+        let dir_root = dir.path().to_path_buf();
+        let replaced = Arc::new(AtomicBool::new(false));
+        let replaced_flag = replaced.clone();
+        let repl_bytes = replacement.clone().into_bytes();
+        let _hook = PostDigestHookGuard::install(&path, move |target| {
+            if !replaced_flag.swap(true, Ordering::SeqCst) {
+                replace_path_atomically(&dir_root, target, &repl_bytes, "post-digest-replace");
+            }
+        });
+
+        let mut res = TestClient::get("http://localhost/large.txt")
+            .add_header("Accept-Encoding", "gzip", true)
+            .send(&replace_service)
+            .await;
+        assert!(replaced.load(Ordering::SeqCst));
+        assert_eq!(res.status_code, Some(StatusCode::OK));
+        assert_eq!(res.headers()["content-encoding"], "gzip");
+        assert_eq!(res.headers()["etag"], expected_gz_etag);
+        assert_eq!(
+            decode_body("gzip", &res.take_bytes(None).await.unwrap()),
+            original.as_bytes()
+        );
+    }
+}
+
+#[tokio::test]
+async fn unverified_files_enforce_if_unmodified_since_without_emitting_false_304() {
+    let dir = TestDir::new();
+    let path = dir.path().join("unverified.bin");
+    let payload = b"unverified large-file stand-in payload";
+    fs::write(&path, payload).unwrap();
+    // Set mtime to 2025-01-01T00:00:00Z (1_735_689_600_000 ms).
+    let mtime_2025_ms = 1_735_689_600_000_u64;
+    #[cfg(windows)]
+    set_times(&path, Some(mtime_2025_ms), None, None).unwrap();
+    #[cfg(not(windows))]
+    set_mtime(&path, mtime_2025_ms).unwrap();
+
+    let cfg = config(dir.path(), &["-e"]);
+    let open_unverified = || {
+        let source = fs::File::open(&path).unwrap();
+        let metadata = source.metadata().unwrap();
+        super::read_snapshot::OpenedFile {
+            path: path.clone(),
+            source,
+            metadata,
+            mime: "application/octet-stream".into(),
+            version: crate::util::ContentVersion::Unverified,
+            encoding_candidate: None,
+        }
+    };
+
+    // 1. Stale `If-Unmodified-Since` (2020 < 2025) must fail closed with 412 on both full and Range
+    //    GET.
+    for range in [None, Some("bytes=0-9")] {
+        let mut req = TestClient::get("http://localhost/unverified.bin")
+            .add_header("If-Unmodified-Since", "Wed, 01 Jan 2020 00:00:00 GMT", true)
+            .build();
+        if let Some(r) = range {
+            req.headers_mut().insert("Range", r.parse().unwrap());
+        }
+        let mut res = Response::new();
+        super::get::serve_open_file(&mut req, &mut res, &cfg, open_unverified()).await;
+        assert_eq!(
+            res.status_code,
+            Some(StatusCode::PRECONDITION_FAILED),
+            "range={range:?}"
+        );
+        assert!(!res.headers().contains_key("etag"));
+        assert!(!res.headers().contains_key("content-range"));
+    }
+
+    // 2. Satisfied `If-Unmodified-Since` (2031 >= 2025) allows 200 OK and 206 Partial Content
+    //    without ETag.
+    let mut ok_full_req = TestClient::get("http://localhost/unverified.bin")
+        .add_header("If-Unmodified-Since", "Wed, 01 Jan 2031 00:00:00 GMT", true)
+        .build();
+    let mut ok_full_res = Response::new();
+    super::get::serve_open_file(&mut ok_full_req, &mut ok_full_res, &cfg, open_unverified()).await;
+    assert_eq!(ok_full_res.status_code, Some(StatusCode::OK));
+    assert!(!ok_full_res.headers().contains_key("etag"));
+    assert_eq!(
+        ok_full_res.take_bytes(None).await.unwrap().as_ref(),
+        payload
+    );
+
+    let mut ok_range_req = TestClient::get("http://localhost/unverified.bin")
+        .add_header("If-Unmodified-Since", "Wed, 01 Jan 2031 00:00:00 GMT", true)
+        .add_header("Range", "bytes=0-9", true)
+        .build();
+    let mut ok_range_res = Response::new();
+    super::get::serve_open_file(
+        &mut ok_range_req,
+        &mut ok_range_res,
+        &cfg,
+        open_unverified(),
+    )
+    .await;
+    assert_eq!(ok_range_res.status_code, Some(StatusCode::PARTIAL_CONTENT));
+    assert!(!ok_range_res.headers().contains_key("etag"));
+    assert_eq!(
+        ok_range_res.take_bytes(None).await.unwrap().as_ref(),
+        &payload[..10]
+    );
+
+    // 3. `If-Modified-Since` on an unverified file never emits a false date-based 304.
+    let mut ims_req = TestClient::get("http://localhost/unverified.bin")
+        .add_header("If-Modified-Since", "Wed, 01 Jan 2031 00:00:00 GMT", true)
+        .build();
+    let mut ims_res = Response::new();
+    super::get::serve_open_file(&mut ims_req, &mut ims_res, &cfg, open_unverified()).await;
+    assert_eq!(ims_res.status_code, Some(StatusCode::OK));
+
+    // 4. Mid-request mutation with restored ancient mtime + `If-Unmodified-Since` fails closed
+    //    (412).
+    let race_path = dir.path().join("mutated_ius.txt");
+    let body_a = "mutated-ius-alpha-0123456789\n".repeat(400);
+    let body_b = "mutated-ius-bravo-9876543210\n".repeat(400);
+    let ancient_ms = 1_577_836_800_000_u64; // 2020-01-01
+    fs::write(&race_path, &body_a).unwrap();
+    #[cfg(windows)]
+    set_times(&race_path, Some(ancient_ms), None, Some(ancient_ms)).unwrap();
+    #[cfg(not(windows))]
+    set_mtime(&race_path, ancient_ms).unwrap();
+
+    let service = Service::new(crate::build_router(config(dir.path(), &[])));
+    let _hook = PostDigestHookGuard::install(&race_path, move |target| {
+        overwrite_in_place_and_restore_times(target, body_b.as_bytes(), ancient_ms, ancient_ms);
+    });
+    let raced_ius = TestClient::get("http://localhost/mutated_ius.txt")
+        .add_header("Accept-Encoding", "gzip", true)
+        .add_header("If-Unmodified-Since", "Wed, 01 Jan 2025 00:00:00 GMT", true)
+        .send(&service)
+        .await;
+    assert_eq!(raced_ius.status_code, Some(StatusCode::PRECONDITION_FAILED));
+}
+
+#[tokio::test]
+async fn propfind_releases_mutation_lock_before_hashing_and_write_conditions_skip_unneeded_etags() {
+    use crate::util::write_conditions::WriteConditions;
+
+    // 1. `WriteConditions::needs_entity_tag` is true only for specific entity-tag lists.
+    assert!(!WriteConditions::default().needs_entity_tag());
+    assert!(
+        !WriteConditions {
+            if_match: Some("*".into()),
+            if_none_match: Some(" * ".into()),
+            if_unmodified_since: Some(time::OffsetDateTime::UNIX_EPOCH),
+        }
+        .needs_entity_tag()
+    );
+    assert!(
+        WriteConditions {
+            if_match: Some("\"v1-abc\"".into()),
+            ..Default::default()
+        }
+        .needs_entity_tag()
+    );
+    assert!(
+        WriteConditions {
+            if_none_match: Some("W/\"v1-abc\"".into()),
+            ..Default::default()
+        }
+        .needs_entity_tag()
+    );
+
+    // 2. WebDAV PROPFIND pins file handles under `mutation_lock`, then releases
+    // `mutation_lock` BEFORE MIME sniffing and BLAKE3 `<D:getetag>` hashing.
+    let dir = TestDir::new();
+    let file_path = dir.path().join("extensionless_dav");
+    let original_text = "propfind unlocked digest & sniff fixture\n".repeat(100);
+    fs::write(&file_path, &original_text).unwrap();
+
+    let cfg = config(dir.path(), &["-w", "-d"]);
+    let service = Service::new(crate::build_router(cfg.clone()));
+
+    let get = TestClient::get("http://localhost/extensionless_dav")
+        .add_header("Accept-Encoding", "identity", true)
+        .send(&service)
+        .await;
+    let expected_etag = get.headers()["etag"].to_str().unwrap().to_owned();
+
+    let lock_was_free = Arc::new(AtomicBool::new(false));
+    let lock_flag = lock_was_free.clone();
+    let lock_ref = cfg.mutation_lock.clone();
+    let dir_root = dir.path().to_path_buf();
+    let _guard = PreSniffHookGuard::install(&file_path, move |target| {
+        if lock_ref.try_lock().is_ok() {
+            lock_flag.store(true, Ordering::SeqCst);
+        }
+        replace_path_atomically(
+            &dir_root,
+            target,
+            b"\x00\xffbinary-replacement-after-propfind-open",
+            "propfind-open",
+        );
+    });
+
+    let mut propfind = RequestBuilder::new(
+        "http://localhost/extensionless_dav",
+        "PROPFIND".parse().unwrap(),
+    )
+    .add_header("Depth", "0", true)
+    .send(&service)
+    .await;
+    assert_eq!(propfind.status_code, Some(StatusCode::MULTI_STATUS));
+    assert!(
+        lock_was_free.load(Ordering::SeqCst),
+        "PROPFIND held mutation_lock during MIME sniffing / getetag hashing"
+    );
+    let xml = propfind.take_string().await.unwrap();
+    assert_eq!(
+        extract_propfind_etag(&xml).as_deref(),
+        Some(expected_etag.as_str())
+    );
+    assert!(xml.contains("text/plain"), "{xml}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_unreadable_and_fifo_extensionless_targets_negotiate_accept_via_single_nonblocking_open()
+ {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new();
+    let fifo = dir.path().join("pipe_no_ext");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let cfg = config(dir.path(), &[]);
+    let service = Service::new(crate::build_router(cfg.clone()));
+
+    // Writerless extensionless FIFO with `Accept: text/plain` must not block on open
+    // and must reject as 406 (device -> application/octet-stream).
+    for method in ["GET", "HEAD"] {
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            RequestBuilder::new("http://localhost/pipe_no_ext", method.parse().unwrap())
+                .add_header("Accept", "text/plain", true)
+                .send(&service),
+        )
+        .await
+        .expect("FIFO open stalled under Accept negotiation");
+        assert_eq!(res.status_code, Some(StatusCode::NOT_ACCEPTABLE));
+    }
+
+    if unsafe { libc::geteuid() } != 0 {
+        let secret = dir.path().join("unreadable_no_ext");
+        fs::write(&secret, b"secret plain text").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        let res = TestClient::get("http://localhost/unreadable_no_ext")
+            .add_header("Accept", "text/plain", true)
+            .send(&service)
+            .await;
+        let _ = fs::set_permissions(&secret, fs::Permissions::from_mode(0o600));
+        assert_eq!(res.status_code, Some(StatusCode::FORBIDDEN));
+    }
+}

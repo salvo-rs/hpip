@@ -114,44 +114,80 @@ fn score(preferences: &[Preference], offered: &mime::Mime) -> Option<(u16, usize
         .map(|(specificity, quality, order)| (quality, specificity, order))
 }
 
-pub(super) fn select(req: &Request, config: &AppConfig, path: &Path) -> Representation {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreOpenRepresentation {
+    Resolved(Representation),
+    NeedsOpenFile,
+}
+
+/// Negotiate `Accept` before opening the target file whenever possible without
+/// reopening an existing extensionless target by path. Returns `NeedsOpenFile`
+/// when content sniffing on the opened file handle is needed to decide.
+pub(super) fn select_pre_open(
+    req: &Request,
+    config: &AppConfig,
+    path: &Path,
+    symlink: bool,
+) -> PreOpenRepresentation {
     if !req.headers().contains_key("accept") {
-        return Representation::File;
+        return PreOpenRepresentation::Resolved(Representation::File);
     }
-    let mut missing = false;
-    let normal = if path.is_dir() {
-        super::get::index_file(config, path)
+    if path.is_dir() {
+        let normal = super::get::index_file(config, path)
             .map(|index| guess_mime_type(&index, &config.mime_type_overrides))
-            .unwrap_or_else(|| "text/html; charset=utf-8".to_owned())
+            .unwrap_or_else(|| "text/html; charset=utf-8".to_owned());
+        return PreOpenRepresentation::Resolved(select_with_normal_mime(
+            req, config, &normal, false,
+        ));
+    }
+    let allowed_existing = path.exists() && !config.is_symlink_denied(symlink, path);
+    let extension_candidate = (config.strip_extensions
+        && !path.exists()
+        && path.extension().is_none())
+    .then(|| {
+        INDEX_EXTENSIONS
+            .iter()
+            .map(|extension| path.with_extension(extension))
+            .find(|candidate| {
+                candidate.is_file() && !config.is_symlink_denied(is_symlink(candidate), candidate)
+            })
+    })
+    .flatten();
+    let missing = !allowed_existing && extension_candidate.is_none();
+    if missing {
+        let normal = config
+            .try_404
+            .as_ref()
+            .filter(|fallback| fallback.is_file())
+            .map(|fallback| guess_mime_type(fallback, &config.mime_type_overrides))
+            .unwrap_or_else(|| "text/html; charset=utf-8".to_owned());
+        return PreOpenRepresentation::Resolved(select_with_normal_mime(
+            req, config, &normal, true,
+        ));
+    }
+    let target = extension_candidate.as_deref().unwrap_or(path);
+    if let Some(known_mime) =
+        crate::util::guess_mime_type_from_extension(target, &config.mime_type_overrides)
+    {
+        return PreOpenRepresentation::Resolved(select_with_normal_mime(
+            req,
+            config,
+            &known_mime,
+            false,
+        ));
+    }
+    let as_text = select_with_normal_mime(req, config, "text/plain", false);
+    let as_binary = select_with_normal_mime(req, config, "application/octet-stream", false);
+    if as_text == as_binary
+        && !matches!(
+            as_text,
+            Representation::File | Representation::NotAcceptable
+        )
+    {
+        PreOpenRepresentation::Resolved(as_text)
     } else {
-        let extension_candidate =
-            (config.strip_extensions && !path.exists() && path.extension().is_none())
-                .then(|| {
-                    INDEX_EXTENSIONS
-                        .iter()
-                        .map(|extension| path.with_extension(extension))
-                        .find(|candidate| {
-                            candidate.is_file()
-                                && !config.is_symlink_denied(is_symlink(candidate), candidate)
-                        })
-                })
-                .flatten();
-        missing = !path.exists() && extension_candidate.is_none();
-        if missing {
-            config
-                .try_404
-                .as_ref()
-                .filter(|fallback| fallback.is_file())
-                .map(|fallback| guess_mime_type(fallback, &config.mime_type_overrides))
-                .unwrap_or_else(|| "text/html; charset=utf-8".to_owned())
-        } else {
-            guess_mime_type(
-                extension_candidate.as_deref().unwrap_or(path),
-                &config.mime_type_overrides,
-            )
-        }
-    };
-    select_with_normal_mime(req, config, &normal, missing)
+        PreOpenRepresentation::NeedsOpenFile
+    }
 }
 
 /// Re-evaluate `Accept` negotiation against the MIME type sniffed from an

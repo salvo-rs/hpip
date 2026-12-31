@@ -1,6 +1,6 @@
 //! Select and open a resource before server-owned namespace mutations can rebind it.
 
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,13 +34,13 @@ pub(super) async fn run<R: Send + 'static>(
 }
 
 /// Run namespace selection and file open while holding the namespace lock, then
-/// release that lock before finalizing the opened snapshot (such as hashing content)
-/// on the same `read_snapshot_jobs` worker.
+/// release that lock before finalizing the opened snapshot (such as hashing content
+/// and probing warm compressed cache entries) on the same `read_snapshot_jobs` worker.
 pub(super) async fn run_then<T, R: Send + 'static>(
     req: &Request,
     config: &Arc<AppConfig>,
     locked: impl FnOnce(&mut Request, &Arc<AppConfig>) -> T + Send + 'static,
-    unlocked: impl FnOnce(T) -> R + Send + 'static,
+    unlocked: impl FnOnce(&Request, &Arc<AppConfig>, T) -> R + Send + 'static,
 ) -> Result<R, StatusCode> {
     run_in_pool(
         req,
@@ -48,7 +48,7 @@ pub(super) async fn run_then<T, R: Send + 'static>(
         move |req, config, guard| {
             let selected = locked(req, config);
             drop(guard);
-            unlocked(selected)
+            unlocked(req, config, selected)
         },
         std::time::Duration::from_secs(30),
         SnapshotPool::Read,
@@ -253,35 +253,15 @@ pub(super) struct OpenedFile {
     pub source: File,
     pub metadata: Metadata,
     pub mime: String,
-    pub version: Option<crate::util::ContentVersion>,
+    pub version: crate::util::ContentVersion,
+    pub encoding_candidate: Option<(crate::config::EncodingType, super::get::EncodedLookup)>,
 }
 
 impl OpenedFile {
     /// Call only while holding the namespace lock. NONBLOCK prevents a FIFO
     /// without a writer from holding that lock indefinitely during open.
     pub fn open(config: &AppConfig, path: &Path) -> std::io::Result<Self> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let mut source = options.open(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            // The owned descriptor is valid for both fcntl calls. No other
-            // descriptor or thread can change its flags during construction.
-            let flags = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_GETFL) };
-            if flags < 0
-                || unsafe {
-                    libc::fcntl(source.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK)
-                } < 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
+        let mut source = crate::util::open_read_nonblocking(path)?;
         let metadata = source.metadata()?;
         #[cfg(test)]
         test_hooks::run_pre_sniff(path);
@@ -296,14 +276,16 @@ impl OpenedFile {
             source,
             metadata,
             mime,
-            version: None,
+            version: crate::util::ContentVersion::Unverified,
+            encoding_candidate: None,
         })
     }
 
-    /// Compute a verified content snapshot digest on the already-opened handle
-    /// after releasing the namespace lock.
-    pub fn compute_version(&mut self) {
-        let version = match self.source.metadata() {
+    /// Compute a verified content snapshot digest and resolve any warm compressed
+    /// cache entry on the `read_snapshot_jobs` blocking worker after releasing
+    /// `mutation_lock`, keeping all synchronous disk I/O off Tokio async threads.
+    pub fn finalize_unlocked(&mut self, req: &Request, config: &AppConfig) {
+        self.version = match self.source.metadata() {
             Ok(fresh_meta) => {
                 let computed =
                     crate::util::ContentVersion::from_open_file(&mut self.source, &fresh_meta)
@@ -313,9 +295,20 @@ impl OpenedFile {
             }
             Err(_) => crate::util::ContentVersion::Unverified,
         };
-        self.version = Some(version);
         #[cfg(test)]
         test_hooks::run_post_digest(&self.path);
+        if let Some(verified) = self.version.verified().cloned()
+            && let Some(encoding) =
+                super::get::file_encoding_candidate(req, config, &self.path, verified.len)
+        {
+            let lookup = super::get::warm_cached_file_encoding(
+                config,
+                &mut self.source,
+                &verified,
+                encoding,
+            );
+            self.encoding_candidate = Some((encoding, lookup));
+        }
     }
 }
 

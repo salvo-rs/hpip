@@ -15,11 +15,61 @@ pub fn preconditions(
     evaluate_preconditions(req, res, etag, Some(modified))
 }
 
-/// Evaluate preconditions for an existing file whose content version could not
-/// be confirmed (e.g. concurrent in-place write or special file). Strong tags
-/// and restored timestamps must never trigger a false 304.
-pub fn unverified_file_preconditions(req: &Request, res: &mut Response) -> bool {
-    evaluate_preconditions(req, res, None, None)
+/// Evaluate preconditions for an existing file without a confirmed strong ETag
+/// (such as files `>= MAX_VERIFIED_FILE_SIZE`, special files, or files mutated
+/// mid-request). Never emits a false 304 from tags or restored timestamps, while
+/// enforcing `If-Unmodified-Since` (`412 Precondition Failed`) fail-safely.
+pub fn unverified_file_preconditions(
+    req: &Request,
+    res: &mut Response,
+    modified: Option<OffsetDateTime>,
+    mutated_mid_request: bool,
+) -> bool {
+    let matches_tag_field = |value: &str, weak| match EntityTagList::parse(value) {
+        Some(EntityTagList::Any) => true,
+        Some(tags) => tags.matches(None, weak),
+        None => false,
+    };
+    let failed = match request_tag_field(req, "if-match") {
+        Ok(Some(value)) => !matches_tag_field(&value, false),
+        Err(_) => true,
+        Ok(None) => match request_date(req, "if-unmodified-since") {
+            // An active mid-request mutation invalidates timestamp trust: fail closed.
+            Some(_) if mutated_mid_request => true,
+            Some(date) => modified.is_some_and(|m| m.unix_timestamp() > date.unix_timestamp()),
+            None => false,
+        },
+    };
+    let matches = match request_tag_field(req, "if-none-match") {
+        Ok(Some(value)) => matches_tag_field(&value, true),
+        Err(_) => false,
+        // Without a verified content version, never emit a date-based 304.
+        Ok(None) => false,
+    };
+    if failed || matches {
+        res.status_code(
+            if failed || !matches!(req.method().as_str(), "GET" | "HEAD") {
+                StatusCode::PRECONDITION_FAILED
+            } else {
+                StatusCode::NOT_MODIFIED
+            },
+        );
+        if let Some(modified) = modified.filter(|_| !mutated_mid_request) {
+            res.headers_mut().insert(
+                "last-modified",
+                crate::util::time::format_http_date(modified)
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        res.headers_mut().remove("content-length");
+        if res.status_code == Some(StatusCode::PRECONDITION_FAILED) {
+            res.headers_mut().remove("content-encoding");
+            res.headers_mut().remove("content-range");
+        }
+        res.body(salvo::http::ResBody::None);
+    }
+    failed || matches
 }
 
 /// Evaluate conditions for an existing generated representation without a stable

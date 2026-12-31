@@ -12,35 +12,36 @@ pub(crate) struct UnresolvedFileEncoding;
 #[handler]
 pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let config = depot.get_typed::<Arc<AppConfig>>().unwrap().clone();
-    let mut opened =
-        match super::read_snapshot::run_then(req, &config, select_head_snapshot, |mut selected| {
+    let opened = match super::read_snapshot::run_then(
+        req,
+        &config,
+        select_head_snapshot,
+        |work_req, work_config, mut selected| {
             if let Ok(opened) = &mut selected {
-                opened.compute_version();
+                opened.finalize_unlocked(work_req, work_config);
             }
             selected
-        })
-        .await
-        {
-            Ok(Ok(opened)) => opened,
-            Ok(Err(mut response)) => {
-                response.body(salvo::http::ResBody::None);
-                *res = *response;
-                return;
-            }
-            Err(status) => {
-                res.status_code(status);
-                return;
-            }
-        };
-    if opened.version.is_none() {
-        opened.compute_version();
-    }
+        },
+    )
+    .await
+    {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(mut response)) => {
+            response.body(salvo::http::ResBody::None);
+            *res = *response;
+            return;
+        }
+        Err(status) => {
+            res.status_code(status);
+            return;
+        }
+    };
     let path = opened.path;
     let mime_type = opened.mime;
     let mut metadata = opened.metadata;
-    let mut std_source = opened.source;
-    let current_stamp = HandleStamp::from_open_file(&std_source).ok();
-    let mut version = opened.version.unwrap_or_default();
+    let source = tokio::fs::File::from_std(opened.source);
+    let mut version = opened.version;
+    let precomputed_encoding = opened.encoding_candidate;
     let mut mutated_mid_request = false;
     let mut response_etag = version.quoted_strong_etag();
     let mut length = Some(match &version {
@@ -49,14 +50,9 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
     });
     let identity_allowed = crate::encoding::request_accept_encoding(req)
         .is_none_or(|accept| crate::encoding::identity_acceptable(&accept));
-    let cached_candidate = version.verified().cloned().and_then(|verified| {
-        let encoding = super::get::file_encoding_candidate(req, &config, &path, verified.len)?;
-        let lookup =
-            super::get::cached_file_encoding(&config, &mut std_source, &verified, encoding);
-        Some((verified, encoding, lookup))
-    });
-    let source = tokio::fs::File::from_std(std_source);
-    if let Some((verified, encoding, mut lookup)) = cached_candidate {
+    if let (Some(verified), Some((encoding, mut lookup))) =
+        (version.verified().cloned(), precomputed_encoding)
+    {
         match &lookup {
             super::get::EncodedLookup::Hit(_) => config.metrics.record_encoded_cache_fs_hit(),
             super::get::EncodedLookup::Negative => {
@@ -87,7 +83,7 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
             // Resolve wildcard/date conditions too when identity cannot be sent,
             // since a coding failure must win over a conditional 304 or 412.
             // Ordinary cold HEAD requests still avoid all encoding work.
-            lookup = match super::get::encoded_file_job(
+            lookup = match super::get::cold_encoded_file_job(
                 &config,
                 &source,
                 &path,
@@ -140,7 +136,7 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
     if let ContentVersion::Verified(verified) = &version
         && !res.headers().contains_key("content-encoding")
         && length.is_some()
-        && current_stamp != Some(verified.stamp)
+        && !super::get::verify_tokio_file_still_matches(&config, &source, verified).await
     {
         version = ContentVersion::Unverified;
         mutated_mid_request = true;
@@ -156,15 +152,16 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
         res.status_code(StatusCode::NOT_ACCEPTABLE);
         return;
     }
+    let modified = file_time_modified(&metadata);
     let blocked = if mutated_mid_request || version.verified().is_none() {
-        crate::http_cache::unverified_file_preconditions(req, res)
-    } else {
-        crate::http_cache::preconditions(
+        crate::http_cache::unverified_file_preconditions(
             req,
             res,
-            response_etag.as_deref(),
-            file_time_modified(&metadata),
+            Some(modified),
+            mutated_mid_request,
         )
+    } else {
+        crate::http_cache::preconditions(req, res, response_etag.as_deref(), modified)
     };
     if blocked {
         return;
@@ -221,9 +218,10 @@ fn select_head_snapshot(
 
     // These GET representations inspect the original resource; extension and
     // default-index selection applies only to ordinary file responses.
-    let representation = super::representation::select(req, config, &path);
-    if let Some(response) =
-        head_non_file_representation(req, config, symlink, &path, representation)
+    if let super::representation::PreOpenRepresentation::Resolved(representation) =
+        super::representation::select_pre_open(req, config, &path, symlink)
+        && let Some(response) =
+            head_non_file_representation(req, config, symlink, &path, representation)
     {
         return Err(response);
     }
@@ -532,6 +530,7 @@ mod tests {
         assert_eq!(cold.status_code, Some(StatusCode::OK));
         assert!(!cold.headers().contains_key("etag"));
         assert!(config.cache_fs_files.read().unwrap().is_empty());
+        assert!(config.cache_fs.read().unwrap().is_empty());
         let direct = TestClient::get("http://localhost/folder/index.html")
             .add_header("Accept-Encoding", "gzip,identity;q=0", true)
             .send(&service)
@@ -616,6 +615,7 @@ mod tests {
         }
         assert!(cold.take_bytes(None).await.unwrap().is_empty());
         assert!(config.cache_fs_files.read().unwrap().is_empty());
+        assert!(config.cache_fs.read().unwrap().is_empty());
         let get = TestClient::get("http://localhost/file.txt")
             .add_header("Accept-Encoding", "gzip,identity;q=0", true)
             .send(&service)

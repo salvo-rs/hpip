@@ -528,11 +528,12 @@ async fn write_prepared_file(
                 break destination;
             }
         };
-        let snapshot = match path_metadata_and_validator(&destination) {
-            Ok(snapshot) => Some(snapshot),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(UploadError::Io(error)),
-        };
+        let snapshot =
+            match path_metadata_for_conditions(&destination, conditions.needs_entity_tag()) {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(UploadError::Io(error)),
+            };
         if !conditions.allows_snapshot(snapshot.as_ref())? {
             return Err(UploadError::PreconditionFailed);
         }
