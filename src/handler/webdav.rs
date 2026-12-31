@@ -1783,6 +1783,12 @@ fn copy_move_work_with_copier(
     let Some(commit_ep) = resolve_copy_move_endpoints(req, config, res) else {
         return;
     };
+    // A symlink may have changed while the lock was released. Only the
+    // original endpoints are covered by the in-flight registration.
+    if commit_ep.req_p != ep.req_p || commit_ep.dest_p != ep.dest_p {
+        res.status_code(StatusCode::CONFLICT);
+        return;
+    }
     if config.writes_temp_dir.is_none() || commit_ep.req_p == commit_ep.dest_p {
         res.status_code(StatusCode::FORBIDDEN);
         return;
@@ -3633,6 +3639,62 @@ mod unlocked_copy_and_metrics_tests {
 
     use super::*;
     use crate::test_support::{TestDir, config};
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn copy_rejects_retargeted_endpoints_before_publication() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+
+        for endpoint in ["source", "destination"] {
+            let fixture = TestDir::new();
+            let root = fixture.path();
+            let alias = root.join(endpoint);
+            let original = root.join("original");
+            let replacement = root.join("replacement");
+            fs::write(&original, b"original").unwrap();
+            fs::write(&replacement, b"replacement").unwrap();
+            let link = symlink(&original, &alias);
+            #[cfg(windows)]
+            if link.as_ref().is_err_and(|e| e.raw_os_error() == Some(1314)) {
+                return;
+            }
+            link.unwrap();
+            if endpoint == "destination" {
+                fs::write(root.join("source"), b"source").unwrap();
+            }
+            let cfg = config(root, &["-w", "-d", "-e"]);
+            let mut request =
+                RequestBuilder::new("http://localhost/source", "COPY".parse().unwrap())
+                    .add_header("Destination", "/destination", true)
+                    .build();
+            let mut response = Response::new();
+            let mut copied = false;
+            copy_move_work_with_copier(
+                &mut request,
+                &cfg,
+                &mut response,
+                false,
+                MutationGuard::blocking(&cfg),
+                |from, to| {
+                    fs::copy(from, to)?;
+                    fs::remove_file(&alias)?;
+                    symlink(&replacement, &alias)?;
+                    copied = true;
+                    Ok(())
+                },
+            );
+            assert!(copied);
+            assert_eq!(response.status_code, Some(StatusCode::CONFLICT));
+            assert_eq!(fs::read(original).unwrap(), b"original");
+            assert_eq!(fs::read(replacement).unwrap(), b"replacement");
+            if endpoint == "source" {
+                assert!(!root.join("destination").exists());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn paused_copy_phase_allows_concurrent_reads_and_disjoint_writes_while_guarding_overlapping_deletes()
