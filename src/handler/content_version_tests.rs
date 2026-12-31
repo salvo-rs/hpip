@@ -1586,3 +1586,90 @@ async fn conditional_304_412_and_warm_encoding_with_range_skip_temp_snapshot_cop
     );
     assert_eq!(copy_counter.copies(), 1);
 }
+
+#[tokio::test]
+async fn snapshot_budget_follows_stream_and_releases_on_cancel() {
+    let dir = TestDir::new();
+    let payload = vec![b'x'; 1024 * 1024 + 1];
+    fs::write(dir.path().join("budget.bin"), &payload).unwrap();
+    let cfg = config(dir.path(), &[]);
+    let budget = cfg.snapshot_mib.clone();
+    let _reserved = budget.try_acquire_many(254).unwrap();
+    let service = Service::new(crate::build_router(cfg));
+    let get = || {
+        TestClient::get("http://localhost/budget.bin").add_header(
+            "Accept-Encoding",
+            "identity",
+            true,
+        )
+    };
+    let held = get().send(&service).await;
+    let tag = held.headers()["etag"].to_str().unwrap().to_owned();
+    assert_eq!(budget.available_permits(), 0);
+
+    let mut fallback = get()
+        .add_header("Range", "bytes=1-10", true)
+        .add_header("If-Range", &tag, true)
+        .send(&service)
+        .await;
+    assert_eq!(fallback.status_code, Some(StatusCode::OK));
+    assert!(!fallback.headers().contains_key("etag"));
+    assert_eq!(
+        fallback.take_bytes(None).await.unwrap().as_ref(),
+        payload.as_slice()
+    );
+    let plain = get().send(&service).await;
+    assert!(!plain.headers().contains_key("etag"));
+    drop(plain);
+    drop(held);
+    let restored = tokio::time::timeout(std::time::Duration::from_secs(5), budget.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(restored);
+    let mut again = get().send(&service).await;
+    assert_eq!(again.headers()["etag"], tag);
+    assert_eq!(
+        again.take_bytes(None).await.unwrap().as_ref(),
+        payload.as_slice()
+    );
+    assert_eq!(budget.available_permits(), 2);
+}
+
+#[tokio::test]
+async fn range_spools_only_requested_span_after_preconditions() {
+    let dir = TestDir::new();
+    let path = dir.path().join("span.bin");
+    let mut payload = vec![b'a'; 2 * 1024 * 1024];
+    payload[65535..65538].copy_from_slice(b"xyz");
+    fs::write(&path, &payload).unwrap();
+    let cfg = config(dir.path(), &[]);
+    let budget = cfg.snapshot_mib.clone();
+    let _reserved = budget.try_acquire_many(255).unwrap();
+    let service = Service::new(crate::build_router(cfg));
+    let counter = SnapshotCopyCounterGuard::install(&path);
+    let tag = format!("\"v1-{}\"", blake3::hash(&payload).to_hex());
+    let get = |span: &'static str| {
+        TestClient::get("http://localhost/span.bin")
+            .add_header("Accept-Encoding", "identity", true)
+            .add_header("Range", span, true)
+    };
+    let invalid = get("bytes=2097152-").send(&service).await;
+    assert_eq!(invalid.status_code, Some(StatusCode::RANGE_NOT_SATISFIABLE));
+    assert_eq!(invalid.headers()["content-range"], "bytes */2097152");
+    let cached = get("bytes=2097152-")
+        .add_header("If-None-Match", &tag, true)
+        .send(&service)
+        .await;
+    assert_eq!(cached.status_code, Some(StatusCode::NOT_MODIFIED));
+    assert_eq!(counter.copies(), 0);
+    let mut range = get("bytes=65535-65537")
+        .add_header("If-Range", &tag, true)
+        .send(&service)
+        .await;
+    assert_eq!(range.status_code, Some(StatusCode::PARTIAL_CONTENT));
+    assert_eq!(range.headers()["etag"], tag);
+    assert_eq!(range.take_bytes(None).await.unwrap().as_ref(), b"xyz");
+    assert_eq!(counter.copies(), 1);
+    assert_eq!(budget.available_permits(), 1);
+}

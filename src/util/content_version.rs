@@ -27,7 +27,32 @@ pub enum BodySnapshotOutcome {
 #[derive(Debug)]
 pub enum VerifiedBodySnapshot {
     Inline(Bytes),
-    TempFile(File),
+    TempFile(TempSnapshot),
+}
+
+/// The file and its reservation travel together from creation through streaming.
+#[derive(Debug)]
+pub struct TempSnapshot {
+    pub(crate) file: File,
+    pub(crate) reservation: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl TempSnapshot {
+    fn create(
+        base: &Path,
+        budget: &std::sync::Arc<tokio::sync::Semaphore>,
+        len: u64,
+    ) -> io::Result<Self> {
+        // Verified files are smaller than MAX_VERIFIED_FILE_SIZE. Round up to
+        // bound both total bytes and the number of simultaneous open files.
+        let units = len.div_ceil(1024 * 1024).max(1) as u32;
+        let reservation = budget
+            .clone()
+            .try_acquire_many_owned(units)
+            .map_err(|_| io::Error::other("snapshot budget exhausted"))?;
+        let file = open_anonymous_temp_file(base)?;
+        Ok(Self { file, reservation })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -73,10 +98,12 @@ impl VerifiedContent {
     /// Materialize an immutable body snapshot (`Inline` for `<= 64 KiB` or an
     /// anonymous/delete-on-close `TempFile` for `> 64 KiB`) while confirming that
     /// the copied bytes hash to `self.hash`.
-    pub fn materialize_temp_snapshot(
+    pub(crate) fn materialize_temp_snapshot(
         &self,
         file: &mut File,
         snapshot_base_dir: &Path,
+        budget: &std::sync::Arc<tokio::sync::Semaphore>,
+        span: std::ops::Range<u64>,
     ) -> BodySnapshotOutcome {
         if let Some(bytes) = &self.inline_bytes {
             return BodySnapshotOutcome::Ready(VerifiedBodySnapshot::Inline(bytes.clone()));
@@ -87,7 +114,8 @@ impl VerifiedContent {
         if !before.same_file_identity(&self.stamp) || before.len != self.len {
             return BodySnapshotOutcome::SourceMutated;
         }
-        let Ok(mut snap) = open_anonymous_temp_file(snapshot_base_dir) else {
+        let Ok(mut snap) = TempSnapshot::create(snapshot_base_dir, budget, span.end - span.start)
+        else {
             return BodySnapshotOutcome::Unavailable;
         };
         if file.rewind().is_err() {
@@ -106,7 +134,16 @@ impl VerifiedContent {
                         return BodySnapshotOutcome::SourceMutated;
                     }
                     hasher.update(&chunk[..read]);
-                    if snap.write_all(&chunk[..read]).is_err() {
+                    // Verify the complete representation but only spool the requested bytes.
+                    let offset = total - read as u64;
+                    let start = span.start.max(offset);
+                    let end = span.end.min(total);
+                    if start < end
+                        && snap
+                            .file
+                            .write_all(&chunk[(start - offset) as usize..(end - offset) as usize])
+                            .is_err()
+                    {
                         let _ = file.rewind();
                         return BodySnapshotOutcome::Unavailable;
                     }
@@ -129,7 +166,7 @@ impl VerifiedContent {
         {
             return BodySnapshotOutcome::SourceMutated;
         }
-        if snap.flush().is_err() || snap.rewind().is_err() {
+        if snap.file.flush().is_err() || snap.file.rewind().is_err() {
             return BodySnapshotOutcome::Unavailable;
         }
         BodySnapshotOutcome::Ready(VerifiedBodySnapshot::TempFile(snap))
@@ -171,10 +208,10 @@ impl ContentVersion {
     /// delete-on-close `TempFile` for `> 64 KiB`) in the same read pass.
     /// If `snapshot_base_dir` is `Some` on a `> 64 KiB` file and the temporary
     /// snapshot file cannot be created or written, degrades cleanly to `Unverified`.
-    pub fn from_open_file_with_snapshot(
+    pub(crate) fn from_open_file_with_snapshot(
         file: &mut File,
         metadata: &Metadata,
-        snapshot_base_dir: Option<&Path>,
+        snapshot_base_dir: Option<(&Path, &std::sync::Arc<tokio::sync::Semaphore>)>,
     ) -> io::Result<(Self, Option<VerifiedBodySnapshot>)> {
         if !metadata.is_file()
             || is_device(&metadata.file_type())
@@ -209,13 +246,15 @@ impl ContentVersion {
                     (hash, len, inline, None)
                 } else {
                     let mut snap = match snapshot_base_dir {
-                        Some(base_dir) => match open_anonymous_temp_file(base_dir) {
-                            Ok(temp) => Some(temp),
-                            Err(_) => {
-                                let _ = file.rewind();
-                                return Ok((Self::Unverified, None));
+                        Some((base_dir, budget)) => {
+                            match TempSnapshot::create(base_dir, budget, stamp_before.len) {
+                                Ok(temp) => Some(temp),
+                                Err(_) => {
+                                    let _ = file.rewind();
+                                    return Ok((Self::Unverified, None));
+                                }
                             }
-                        },
+                        }
                         None => None,
                     };
                     let mut hasher = blake3::Hasher::new();
@@ -231,7 +270,7 @@ impl ContentVersion {
                                     break;
                                 }
                                 if let Some(temp) = snap.as_mut()
-                                    && temp.write_all(&chunk[..read]).is_err()
+                                    && temp.file.write_all(&chunk[..read]).is_err()
                                 {
                                     let _ = file.rewind();
                                     return Ok((Self::Unverified, None));
@@ -253,11 +292,11 @@ impl ContentVersion {
                 continue;
             }
             if let Some(temp) = snap_file.as_mut()
-                && (temp.flush().is_err() || temp.rewind().is_err())
+                && (temp.file.flush().is_err() || temp.file.rewind().is_err())
             {
                 return Ok((Self::Unverified, None));
             }
-            let make_body_snapshot = |inline: &Option<Bytes>, snap: Option<File>| {
+            let make_body_snapshot = |inline: &Option<Bytes>, snap: Option<TempSnapshot>| {
                 if let Some(temp) = snap {
                     Some(VerifiedBodySnapshot::TempFile(temp))
                 } else {

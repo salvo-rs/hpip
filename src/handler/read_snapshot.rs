@@ -383,7 +383,9 @@ impl OpenedFile {
                 .headers()
                 .contains_key(salvo::http::header::IF_MODIFIED_SINCE);
 
-        if for_get_body && enc_candidate.is_none() && !has_cond_headers {
+        // Resolve If-Range and preconditions before allocating a range snapshot.
+        let has_range = req.headers().contains_key(salvo::http::header::RANGE);
+        if for_get_body && enc_candidate.is_none() && !has_cond_headers && !has_range {
             if force_snap_fail && fresh_meta.len() > crate::util::INLINE_VERIFIED_LIMIT {
                 self.version = crate::util::ContentVersion::Unverified;
                 self.body_snapshot = None;
@@ -392,7 +394,9 @@ impl OpenedFile {
                     crate::util::ContentVersion::from_open_file_with_snapshot(
                         &mut self.source,
                         &fresh_meta,
-                        snap_base.as_deref(),
+                        snap_base
+                            .as_deref()
+                            .map(|base| (base, &config.snapshot_mib)),
                     )
                     .unwrap_or((crate::util::ContentVersion::Unverified, None));
                 #[cfg(test)]
@@ -437,7 +441,7 @@ impl OpenedFile {
             self.encoding_candidate = Some((encoding, lookup));
         }
 
-        if !for_get_body {
+        if !for_get_body || has_range {
             return;
         }
 
@@ -466,7 +470,12 @@ impl OpenedFile {
             } else {
                 match snap_base.as_deref() {
                     Some(base) => {
-                        match verified.materialize_temp_snapshot(&mut self.source, base) {
+                        match verified.materialize_temp_snapshot(
+                            &mut self.source,
+                            base,
+                            &config.snapshot_mib,
+                            0..verified.len,
+                        ) {
                             crate::util::BodySnapshotOutcome::Ready(snap) => {
                                 #[cfg(test)]
                                 if matches!(snap, crate::util::VerifiedBodySnapshot::TempFile(_)) {

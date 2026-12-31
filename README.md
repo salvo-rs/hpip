@@ -226,6 +226,12 @@ byte budgets and entry limits; `--encoded-prune` controls expiration independent
 of those capacity limits. Temporary state belongs to one server instance and is
 cleaned after graceful request and worker shutdown.
 
+Each server instance reserves up to 256 MiB for active temporary file snapshots,
+rounded up to the next MiB per file. A single byte range stores only the requested
+span while the strong ETag covers the full representation. If the budget is full,
+identity downloads can continue without a strong ETag, and If-Range falls back
+to a full response. Closing the stream releases its reservation.
+
 HTML directory listings, JSON metadata, and WebDAV PROPFIND snapshots use the
 bounded worker pool. Each directory snapshot is limited to 10,000 entries and
 each generated listing or metadata response to 16 MiB; exceeding either budget

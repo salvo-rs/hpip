@@ -284,7 +284,7 @@ fn handle_nonexistent_get(
             salvo::http::header::CONTENT_LENGTH,
             length.to_string().parse().unwrap(),
         );
-        stream_file(res, tokio::fs::File::from_std(opened.source), length);
+        stream_file(res, tokio::fs::File::from_std(opened.source), length, None);
         return;
     }
 
@@ -391,7 +391,19 @@ pub(super) async fn serve_open_file(
                 if let ContentVersion::Verified(verified) = &version
                     && body_snapshot.is_none()
                 {
-                    match materialize_tokio_file_snapshot(config, &file, req_p, verified).await {
+                    let Some((from, to)) = parse_byte_range(&range, flen) else {
+                        range_not_satisfiable(res, flen);
+                        return;
+                    };
+                    match materialize_tokio_file_snapshot(
+                        config,
+                        &file,
+                        req_p,
+                        verified,
+                        from..to + 1,
+                    )
+                    .await
+                    {
                         BodySnapshotOutcome::Ready(snap) => body_snapshot = Some(snap),
                         BodySnapshotOutcome::Unavailable => version = ContentVersion::Unverified,
                         BodySnapshotOutcome::SourceMutated => {
@@ -517,7 +529,12 @@ pub(super) async fn serve_open_file(
                     salvo::http::header::CONTENT_LENGTH,
                     encoded.length.to_string().parse().unwrap(),
                 );
-                stream_file(res, tokio::fs::File::from_std(encoded.file), encoded.length);
+                stream_file(
+                    res,
+                    tokio::fs::File::from_std(encoded.file),
+                    encoded.length,
+                    None,
+                );
                 return;
             }
             EncodedOutcome::NotEncoded => {}
@@ -566,7 +583,9 @@ pub(super) async fn serve_open_file(
         if let ContentVersion::Verified(verified) = &version
             && body_snapshot.is_none()
         {
-            match materialize_tokio_file_snapshot(config, &file, req_p, verified).await {
+            match materialize_tokio_file_snapshot(config, &file, req_p, verified, 0..verified.len)
+                .await
+            {
                 BodySnapshotOutcome::Ready(snap) => body_snapshot = Some(snap),
                 BodySnapshotOutcome::Unavailable => version = ContentVersion::Unverified,
                 BodySnapshotOutcome::SourceMutated => {
@@ -601,6 +620,7 @@ pub(super) async fn serve_open_file(
         return;
     }
 
+    let mut reservation = None;
     enum PreparedBody {
         Inline(salvo::hyper::body::Bytes),
         Stream(tokio::fs::File),
@@ -612,7 +632,8 @@ pub(super) async fn serve_open_file(
             PreparedBody::Inline(bytes)
         }
         Some(VerifiedBodySnapshot::TempFile(snap_file)) => {
-            let mut snap = tokio::fs::File::from_std(snap_file);
+            reservation = Some(snap_file.reservation);
+            let mut snap = tokio::fs::File::from_std(snap_file.file);
             if snap.seek(std::io::SeekFrom::Start(0)).await.is_err() {
                 res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
                 return;
@@ -683,7 +704,7 @@ pub(super) async fn serve_open_file(
         PreparedBody::Inline(bytes) => {
             res.body(salvo::http::ResBody::Once(bytes));
         }
-        PreparedBody::Stream(stream_source) => stream_file(res, stream_source, flen),
+        PreparedBody::Stream(stream_source) => stream_file(res, stream_source, flen, reservation),
     }
 }
 
@@ -754,6 +775,7 @@ async fn materialize_tokio_file_snapshot(
     file: &tokio::fs::File,
     path: &Path,
     verified: &VerifiedContent,
+    span: std::ops::Range<u64>,
 ) -> BodySnapshotOutcome {
     if let Some(bytes) = &verified.inline_bytes {
         return BodySnapshotOutcome::Ready(VerifiedBodySnapshot::Inline(bytes.clone()));
@@ -770,11 +792,13 @@ async fn materialize_tokio_file_snapshot(
     let mut std_file = cloned.into_std().await;
     let verified_clone = verified.clone();
     let base_dir = config.snapshot_temp_base_dir();
+    let budget = config.snapshot_mib.clone();
     #[cfg(test)]
     let path_buf = path.to_path_buf();
     let Some(job) = config
         .spawn_read_snapshot(move || {
-            let outcome = verified_clone.materialize_temp_snapshot(&mut std_file, &base_dir);
+            let outcome =
+                verified_clone.materialize_temp_snapshot(&mut std_file, &base_dir, &budget, span);
             #[cfg(test)]
             if matches!(
                 outcome,
@@ -1193,6 +1217,14 @@ struct RangeRepresentation<'a> {
     quoted_etag: Option<&'a str>,
 }
 
+fn range_not_satisfiable(res: &mut Response, flen: u64) {
+    res.status_code(StatusCode::RANGE_NOT_SATISFIABLE);
+    res.headers_mut().insert(
+        salvo::http::header::CONTENT_RANGE,
+        format!("bytes */{flen}").parse().unwrap(),
+    );
+}
+
 async fn handle_get_file_range(
     req: &mut Request,
     res: &mut Response,
@@ -1211,11 +1243,7 @@ async fn handle_get_file_range(
     let remote = req.remote_addr().to_string();
 
     let Some((from, to)) = parse_byte_range(range_str, flen) else {
-        res.status_code(StatusCode::RANGE_NOT_SATISFIABLE);
-        res.headers_mut().insert(
-            salvo::http::header::CONTENT_RANGE,
-            format!("bytes */{flen}").parse().unwrap(),
-        );
+        range_not_satisfiable(res, flen);
         return;
     };
 
@@ -1232,17 +1260,15 @@ async fn handle_get_file_range(
     );
 
     let content_len = to - from + 1;
+    let mut reservation = None;
     let positioned_stream = match source {
         RangeBodySource::Snapshot(VerifiedBodySnapshot::Inline(bytes)) => {
             Err(bytes.slice(from as usize..=to as usize))
         }
         RangeBodySource::Snapshot(VerifiedBodySnapshot::TempFile(snap_file)) => {
-            let mut snap = tokio::fs::File::from_std(snap_file);
-            if snap.seek(std::io::SeekFrom::Start(from)).await.is_err() {
-                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                return;
-            }
-            Ok(snap)
+            // Only the requested span was written, starting at offset zero.
+            reservation = Some(snap_file.reservation);
+            Ok(tokio::fs::File::from_std(snap_file.file))
         }
         RangeBodySource::MutableFile(mut file) => {
             debug_assert!(quoted_etag.is_none());
@@ -1288,7 +1314,7 @@ async fn handle_get_file_range(
             });
         }
         Ok(stream_source) => {
-            stream_file(res, stream_source, content_len);
+            stream_file(res, stream_source, content_len, reservation);
         }
     }
 }
@@ -1315,9 +1341,15 @@ pub(crate) fn parse_byte_range(header: &str, length: u64) -> Option<(u64, u64)> 
 }
 
 /// The channel has backpressure; a request retains at most a small file chunk.
-fn stream_file(res: &mut Response, mut file: tokio::fs::File, mut remaining: u64) {
+fn stream_file(
+    res: &mut Response,
+    mut file: tokio::fs::File,
+    mut remaining: u64,
+    reservation: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
     let mut sender = res.channel();
     tokio::spawn(async move {
+        let _reservation = reservation;
         while remaining != 0 && !sender.is_closed() {
             let mut chunk = vec![0; remaining.min(64 * 1024) as usize];
             match file.read(&mut chunk).await {

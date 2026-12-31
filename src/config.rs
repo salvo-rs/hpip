@@ -225,6 +225,8 @@ pub struct AppConfig {
     pub blocking_jobs: std::sync::Arc<tokio::sync::Semaphore>,
     pub encode_jobs: std::sync::Arc<tokio::sync::Semaphore>,
     pub archive_jobs: std::sync::Arc<tokio::sync::Semaphore>,
+    /// One permit per MiB (rounded up), held until the snapshot stream closes.
+    pub(crate) snapshot_mib: std::sync::Arc<tokio::sync::Semaphore>,
     pub read_snapshot_jobs: std::sync::Arc<tokio::sync::Semaphore>,
     pub mutation_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub metrics: std::sync::Arc<ServerMetrics>,
@@ -331,6 +333,7 @@ impl AppConfig {
             blocking_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             encode_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             archive_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            snapshot_mib: std::sync::Arc::new(tokio::sync::Semaphore::new(256)),
             read_snapshot_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             mutation_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             metrics: Default::default(),
