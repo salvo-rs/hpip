@@ -73,6 +73,11 @@ impl HandleStamp {
         Ok(Self::from_metadata(&file.metadata().await?))
     }
 
+    /// Capture a handle stamp for a deferred unlocked open without holding a descriptor.
+    pub fn capture_for_deferred_open(_path: &Path, metadata: &Metadata) -> Option<Self> {
+        Some(Self::from_metadata(metadata))
+    }
+
     pub fn same_file_identity(&self, other: &Self) -> bool {
         self.dev == other.dev && self.ino == other.ino
     }

@@ -2,6 +2,7 @@ use std::fs::{File, Metadata};
 use std::io;
 #[cfg(test)]
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
@@ -10,8 +11,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_NOT_SUPPORTED, FILETIME,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo,
-    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileTime,
+    BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo,
+    FileIdInfo, GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    SetFileTime,
 };
 
 /// Get windows-style attributes for the specified file
@@ -104,6 +106,16 @@ impl HandleStamp {
 
     pub async fn from_tokio_file(file: &tokio::fs::File) -> io::Result<Self> {
         Self::from_raw_file(file)
+    }
+
+    /// Capture a handle stamp via a short-lived attribute-only handle (closed immediately)
+    /// so large `PROPFIND Depth: 1` walks do not hold hundreds of open handles simultaneously.
+    pub fn capture_for_deferred_open(path: &Path, _metadata: &Metadata) -> Option<Self> {
+        let attr_file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(path)
+            .ok()?;
+        Self::from_raw_file(&attr_file).ok()
     }
 
     pub fn same_file_identity(&self, other: &Self) -> bool {

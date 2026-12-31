@@ -95,6 +95,7 @@ impl ContentVersion {
                 file.rewind()?;
                 return Ok(Self::Unverified);
             }
+            let within_coarse_window = stamp_before.is_within_coarse_window();
             file.rewind()?;
 
             let (hash, bytes_read, inline_bytes) = if stamp_before.len <= INLINE_VERIFIED_LIMIT {
@@ -140,10 +141,10 @@ impl ContentVersion {
             if bytes_read != stamp_before.len || stamp_before != stamp_mid {
                 continue;
             }
-            // Static files outside the coarse clock tick window need only one read
-            // pass once `stamp_before == stamp_mid`; freshly modified files run a
-            // confirmation pass to guard against same-tick mid-read mutations.
-            if !stamp_mid.is_within_coarse_window() {
+            // Static files already outside the coarse clock tick window before Pass 1
+            // started need only one read pass once `stamp_before == stamp_mid`; freshly
+            // modified files run Pass 2 even if Pass 1 itself took longer than 100 ms.
+            if !within_coarse_window {
                 return Ok(Self::Verified(VerifiedContent {
                     hash,
                     len: bytes_read,

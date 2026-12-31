@@ -136,6 +136,7 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
     if let ContentVersion::Verified(verified) = &version
         && !res.headers().contains_key("content-encoding")
         && length.is_some()
+        && verified.inline_bytes.is_none()
         && !super::get::verify_tokio_file_still_matches(&config, &source, verified).await
     {
         version = ContentVersion::Unverified;

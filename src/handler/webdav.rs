@@ -312,13 +312,43 @@ fn propfind_snapshot_with_guard(
     ))
 }
 
+/// Maximum open file descriptors pinned simultaneously under `mutation_lock` by a
+/// single `PROPFIND` request. `Depth: 0` (1 file) and small directories stay 100%
+/// handle-pinned, while large `Depth: 1` listings defer remaining opens to one-at-a-time
+/// unlocked streaming so low `RLIMIT_NOFILE` limits (e.g. 256 on macOS) cannot trigger
+/// `EMFILE` or silently drop `<D:getetag>`.
+const MAX_PINNED_PROPFIND_FILES: usize = 16;
+
+enum PropfindFileSource {
+    None,
+    Pinned(fs::File),
+    Deferred(Option<crate::util::HandleStamp>),
+}
+
+fn is_fd_exhaustion(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_TOO_MANY_OPEN_FILES = 4
+        err.raw_os_error() == Some(4)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 struct PropfindEntrySnapshot {
     href: String,
     path: std::path::PathBuf,
     metadata: Metadata,
     is_file: bool,
     win32_attributes: Option<u32>,
-    open_file: Option<fs::File>,
+    file_source: PropfindFileSource,
     content_type: Option<String>,
     etag: Option<String>,
 }
@@ -330,6 +360,7 @@ impl PropfindEntrySnapshot {
         path: std::path::PathBuf,
         metadata: Metadata,
         (wants_getetag, wants_contenttype, wants_win32_attr): (bool, bool, bool),
+        pinned_files: &mut usize,
     ) -> Self {
         let is_file = is_actually_file(&metadata.file_type(), &path);
         let win32_attributes = wants_win32_attr.then(|| win32_file_attributes(&metadata, &path));
@@ -345,10 +376,23 @@ impl PropfindEntrySnapshot {
             && metadata.is_file()
             && !is_device(&metadata.file_type())
             && metadata.len() > 0;
-        let open_file = if need_open_for_etag || need_open_for_mime {
-            open_read_nonblocking(&path).ok()
+        let file_source = if !(need_open_for_etag || need_open_for_mime) {
+            PropfindFileSource::None
+        } else if *pinned_files < MAX_PINNED_PROPFIND_FILES {
+            match open_read_nonblocking(&path) {
+                Ok(file) => {
+                    *pinned_files += 1;
+                    PropfindFileSource::Pinned(file)
+                }
+                Err(err) if is_fd_exhaustion(&err) => PropfindFileSource::Deferred(
+                    crate::util::HandleStamp::capture_for_deferred_open(&path, &metadata),
+                ),
+                Err(_) => PropfindFileSource::None,
+            }
         } else {
-            None
+            PropfindFileSource::Deferred(crate::util::HandleStamp::capture_for_deferred_open(
+                &path, &metadata,
+            ))
         };
         let content_type = if !wants_contenttype {
             None
@@ -367,7 +411,7 @@ impl PropfindEntrySnapshot {
             metadata,
             is_file,
             win32_attributes,
-            open_file,
+            file_source,
             content_type,
             etag: None,
         }
@@ -379,12 +423,30 @@ impl PropfindEntrySnapshot {
         wants_getetag: bool,
         wants_contenttype: bool,
     ) {
-        #[cfg(test)]
-        if self.open_file.is_some() {
-            super::read_snapshot::test_hooks::run_pre_sniff(&self.path);
-        }
+        let mut resolved_file =
+            match std::mem::replace(&mut self.file_source, PropfindFileSource::None) {
+                PropfindFileSource::None => None,
+                PropfindFileSource::Pinned(file) => {
+                    #[cfg(test)]
+                    super::read_snapshot::test_hooks::run_pre_sniff(&self.path);
+                    Some(file)
+                }
+                PropfindFileSource::Deferred(Some(expected_stamp)) => {
+                    open_read_nonblocking(&self.path)
+                        .ok()
+                        .filter(|file| {
+                            crate::util::HandleStamp::from_open_file(file)
+                                .is_ok_and(|actual| actual == expected_stamp)
+                        })
+                        .inspect(|_| {
+                            #[cfg(test)]
+                            super::read_snapshot::test_hooks::run_pre_sniff(&self.path);
+                        })
+                }
+                PropfindFileSource::Deferred(None) => None,
+            };
         if wants_contenttype && self.content_type.is_none() {
-            let mime = match self.open_file.as_mut() {
+            let mime = match resolved_file.as_mut() {
                 Some(file) => guess_mime_type_open_file(
                     &self.path,
                     file,
@@ -397,14 +459,13 @@ impl PropfindEntrySnapshot {
             self.content_type = Some(mime);
         }
         if wants_getetag
-            && let Some(mut file) = self.open_file.take()
+            && let Some(mut file) = resolved_file.take()
             && let Ok(file_meta) = file.metadata()
         {
             self.etag = ContentVersion::from_open_file(&mut file, &file_meta)
                 .ok()
                 .and_then(|version| version.strong_etag());
         }
-        self.open_file = None;
     }
 }
 
@@ -451,16 +512,19 @@ fn write_propfind_output(
 
     let meta = path.metadata()?;
     let is_dir = meta.is_dir();
+    let mut pinned_files = 0_usize;
     let mut snapshots = vec![PropfindEntrySnapshot::capture_locked(
         config,
         url.to_owned(),
         path.to_path_buf(),
         meta,
         capture_flags,
+        &mut pinned_files,
     )];
 
     // The request handler only accepts Depth 0 and 1. Visit direct children
-    // once and pin open handles while holding the namespace lock, then release
+    // once while holding the namespace lock (pinning up to `MAX_PINNED_PROPFIND_FILES`
+    // descriptors and recording stamps for deferred entries), then release
     // `mutation_lock` before reading/hashing file bytes or rendering XML.
     if is_dir && depth == Depth::One {
         let mut href = url.to_string();
@@ -505,6 +569,7 @@ fn write_propfind_output(
                 child,
                 metadata,
                 capture_flags,
+                &mut pinned_files,
             ));
         }
     }

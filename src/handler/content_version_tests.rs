@@ -1114,6 +1114,154 @@ async fn propfind_releases_mutation_lock_before_hashing_and_write_conditions_ski
     assert!(xml.contains("text/plain"), "{xml}");
 }
 
+#[tokio::test]
+async fn propfind_depth_one_with_320_files_emits_all_strong_etags_and_sniffed_mimes_without_fd_exhaustion()
+ {
+    let dir = TestDir::new();
+    let total_files = 320_usize;
+    let mut expected = std::collections::BTreeMap::new();
+    for idx in 0..total_files {
+        let name = if idx % 2 == 0 {
+            format!("item_{idx:03}")
+        } else {
+            format!("item_{idx:03}.txt")
+        };
+        let content = format!("propfind-depth-one-entry-{idx:03}-utf8-content\n");
+        fs::write(dir.path().join(&name), &content).unwrap();
+        let expected_etag = format!("\"v1-{}\"", blake3::hash(content.as_bytes()).to_hex());
+        expected.insert(format!("/{name}"), expected_etag);
+    }
+
+    let service = Service::new(crate::build_router(config(dir.path(), &["-w", "-d"])));
+
+    let parse_responses = |xml: &str| {
+        use xml::reader::{EventReader, XmlEvent};
+        let mut map = std::collections::BTreeMap::new();
+        let mut active_tag: Option<String> = None;
+        let mut href: Option<String> = None;
+        let mut etag: Option<String> = None;
+        let mut mime: Option<String> = None;
+        let mut has_404 = false;
+        for event in EventReader::from_str(xml) {
+            match event.unwrap() {
+                XmlEvent::StartElement { name, .. } => {
+                    if name.local_name == "response" {
+                        href = None;
+                        etag = None;
+                        mime = None;
+                        has_404 = false;
+                    }
+                    active_tag = Some(name.local_name);
+                }
+                XmlEvent::Characters(value) => match active_tag.as_deref() {
+                    Some("href") => href = Some(value),
+                    Some("getetag") => etag = Some(value),
+                    Some("getcontenttype") => mime = Some(value),
+                    Some("status") if value.contains("404") => has_404 = true,
+                    _ => {}
+                },
+                XmlEvent::EndElement { name } => {
+                    active_tag = None;
+                    if name.local_name == "response"
+                        && let Some(h) = href.take()
+                    {
+                        map.insert(h, (etag.take(), mime.take(), has_404));
+                    }
+                }
+                _ => {}
+            }
+        }
+        map
+    };
+
+    // 1. AllProp Depth: 1 across 320 files (> macOS default RLIMIT_NOFILE = 256).
+    let mut allprop = RequestBuilder::new("http://localhost/", "PROPFIND".parse().unwrap())
+        .add_header("Depth", "1", true)
+        .send(&service)
+        .await;
+    assert_eq!(allprop.status_code, Some(StatusCode::MULTI_STATUS));
+    let allprop_xml = allprop.take_string().await.unwrap();
+    let allprop_entries = parse_responses(&allprop_xml);
+    assert_eq!(allprop_entries.len(), total_files + 1);
+    for (href, expected_etag) in &expected {
+        let (etag, mime, has_404) = allprop_entries
+            .get(href)
+            .unwrap_or_else(|| panic!("missing {href} in AllProp response"));
+        assert!(!has_404, "unexpected 404 propstat for {href}");
+        assert_eq!(etag.as_deref(), Some(expected_etag.as_str()), "href={href}");
+        assert_eq!(mime.as_deref(), Some("text/plain"), "href={href}");
+    }
+
+    // 2. Explicit `<D:getetag/>` + `<D:getcontenttype/>` Depth: 1 across all 320 files.
+    let mut explicit = RequestBuilder::new("http://localhost/", "PROPFIND".parse().unwrap())
+        .add_header("Depth", "1", true)
+        .body(
+            r#"<D:propfind xmlns:D="DAV:"><D:prop><D:getetag/><D:getcontenttype/></D:prop></D:propfind>"#,
+        )
+        .send(&service)
+        .await;
+    assert_eq!(explicit.status_code, Some(StatusCode::MULTI_STATUS));
+    let explicit_xml = explicit.take_string().await.unwrap();
+    let explicit_entries = parse_responses(&explicit_xml);
+    assert_eq!(explicit_entries.len(), total_files + 1);
+    for (href, expected_etag) in &expected {
+        let (etag, mime, has_404) = explicit_entries
+            .get(href)
+            .unwrap_or_else(|| panic!("missing {href} in explicit PROPFIND response"));
+        assert!(!has_404, "unexpected 404 propstat for {href}");
+        assert_eq!(etag.as_deref(), Some(expected_etag.as_str()), "href={href}");
+        assert_eq!(mime.as_deref(), Some("text/plain"), "href={href}");
+    }
+
+    // 3. If a deferred entry (>= MAX_PINNED_PROPFIND_FILES) is overwritten in-place with restored
+    //    mtime after `mutation_lock` is released, PROPFIND detects the stamp mismatch and omits its
+    //    `getetag` rather than mixing new bytes with old metadata.
+    let ordered = crate::util::metadata::directory_entries(dir.path()).unwrap();
+    assert_eq!(ordered.len(), total_files);
+    let hook_trigger = ordered[0].path();
+    let deferred_target = ordered[total_files - 1].path();
+    let deferred_href = format!(
+        "/{}",
+        deferred_target.file_name().unwrap().to_str().unwrap()
+    );
+    let untouched_deferred_href = format!(
+        "/{}",
+        ordered[total_files - 2].file_name().to_str().unwrap()
+    );
+    let fixed_ms = 1_700_000_000_000_u64;
+    #[cfg(windows)]
+    set_times(&deferred_target, Some(fixed_ms), None, Some(fixed_ms)).unwrap();
+    #[cfg(not(windows))]
+    set_mtime(&deferred_target, fixed_ms).unwrap();
+
+    let mutated_deferred = deferred_target.clone();
+    let _hook = PreSniffHookGuard::install(&hook_trigger, move |_| {
+        // Ensure a distinct status-change tick before in-place overwrite + timestamp restore.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        overwrite_in_place_and_restore_times(
+            &mutated_deferred,
+            b"propfind-depth-one-entry-999-mutated-bytes\n",
+            fixed_ms,
+            fixed_ms,
+        );
+    });
+    let mut raced = RequestBuilder::new("http://localhost/", "PROPFIND".parse().unwrap())
+        .add_header("Depth", "1", true)
+        .send(&service)
+        .await;
+    assert_eq!(raced.status_code, Some(StatusCode::MULTI_STATUS));
+    let raced_entries = parse_responses(&raced.take_string().await.unwrap());
+    let (mutated_etag, ..) = &raced_entries[&deferred_href];
+    assert!(
+        mutated_etag.is_none(),
+        "deferred entry mutated after unlock must omit getetag, got {mutated_etag:?}"
+    );
+    assert_eq!(
+        raced_entries[&untouched_deferred_href].0.as_deref(),
+        Some(expected[&untouched_deferred_href].as_str())
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_unreadable_and_fifo_extensionless_targets_negotiate_accept_via_single_nonblocking_open()
