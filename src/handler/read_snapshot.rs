@@ -185,6 +185,13 @@ pub(super) mod test_hooks {
         REGISTRY.get_or_init(|| Mutex::new(HashSet::new()))
     }
 
+    fn snapshot_copy_registry()
+    -> &'static Mutex<HashMap<PathBuf, Arc<std::sync::atomic::AtomicUsize>>> {
+        static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<std::sync::atomic::AtomicUsize>>>> =
+            OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
     fn hook_key(path: &Path) -> PathBuf {
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
             && let Ok(canon_parent) = std::fs::canonicalize(parent)
@@ -251,6 +258,40 @@ pub(super) mod test_hooks {
     impl Drop for SnapshotFailHookGuard {
         fn drop(&mut self) {
             snapshot_fail_registry().lock().unwrap().remove(&self.path);
+        }
+    }
+
+    pub struct SnapshotCopyCounterGuard {
+        path: PathBuf,
+        count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SnapshotCopyCounterGuard {
+        pub fn install(path: &Path) -> Self {
+            let key = hook_key(path);
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            snapshot_copy_registry()
+                .lock()
+                .unwrap()
+                .insert(key.clone(), count.clone());
+            Self { path: key, count }
+        }
+
+        pub fn copies(&self) -> usize {
+            self.count.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for SnapshotCopyCounterGuard {
+        fn drop(&mut self) {
+            snapshot_copy_registry().lock().unwrap().remove(&self.path);
+        }
+    }
+
+    pub fn record_temp_snapshot_copy(path: &Path) {
+        let key = hook_key(path);
+        if let Some(counter) = snapshot_copy_registry().lock().unwrap().get(&key) {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -329,16 +370,8 @@ impl OpenedFile {
         let force_snap_fail = false;
         let snap_base = (!force_snap_fail).then(|| config.snapshot_temp_base_dir());
 
-        let has_single_byte_range = req
-            .headers()
-            .get(salvo::http::header::RANGE)
-            .and_then(|header| header.to_str().ok())
-            .is_some_and(|range| range.starts_with("bytes=") && !range.contains(','));
-        let enc_candidate = if has_single_byte_range {
-            None
-        } else {
-            super::get::file_encoding_candidate(req, config, &self.path, fresh_meta.len())
-        };
+        let enc_candidate =
+            super::get::file_encoding_candidate(req, config, &self.path, fresh_meta.len());
         let has_cond_headers = req
             .headers()
             .contains_key(salvo::http::header::IF_NONE_MATCH)
@@ -362,6 +395,13 @@ impl OpenedFile {
                         snap_base.as_deref(),
                     )
                     .unwrap_or((crate::util::ContentVersion::Unverified, None));
+                #[cfg(test)]
+                if matches!(
+                    body_snapshot,
+                    Some(crate::util::VerifiedBodySnapshot::TempFile(_))
+                ) {
+                    test_hooks::record_temp_snapshot_copy(&self.path);
+                }
                 self.version = version;
                 self.body_snapshot = body_snapshot;
             }
@@ -387,7 +427,6 @@ impl OpenedFile {
         if let Some(verified) = self.version.verified().cloned()
             && let Some(encoding) =
                 super::get::file_encoding_candidate(req, config, &self.path, verified.len)
-            && !(for_get_body && has_single_byte_range)
         {
             let lookup = super::get::warm_cached_file_encoding(
                 config,
@@ -416,11 +455,23 @@ impl OpenedFile {
         {
             let modified = crate::util::file_time_modified(&self.metadata);
             let quoted = verified.quoted_strong_etag();
-            if !crate::http_cache::would_block_preconditions(req, Some(&quoted), modified) {
+            if crate::http_cache::would_block_preconditions(req, Some(&quoted), modified) {
+                // Verify temporary snapshot directory availability without creating a file.
+                let can_open_snapshot = snap_base
+                    .as_deref()
+                    .is_some_and(|base| base.is_dir() || std::fs::create_dir_all(base).is_ok());
+                if !can_open_snapshot {
+                    self.version = crate::util::ContentVersion::Unverified;
+                }
+            } else {
                 match snap_base.as_deref() {
                     Some(base) => {
                         match verified.materialize_temp_snapshot(&mut self.source, base) {
                             crate::util::BodySnapshotOutcome::Ready(snap) => {
+                                #[cfg(test)]
+                                if matches!(snap, crate::util::VerifiedBodySnapshot::TempFile(_)) {
+                                    test_hooks::record_temp_snapshot_copy(&self.path);
+                                }
                                 self.body_snapshot = Some(snap);
                             }
                             crate::util::BodySnapshotOutcome::Unavailable => {

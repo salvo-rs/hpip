@@ -12,8 +12,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO,
-    FILE_FLAG_DELETE_ON_CLOSE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo, FileIdInfo,
-    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileTime,
+    FILE_FLAG_DELETE_ON_CLOSE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FileBasicInfo, FileIdInfo, GetFileAttributesW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, SetFileTime,
 };
 
 /// Get windows-style attributes for the specified file
@@ -165,6 +166,7 @@ pub fn open_anonymous_temp_file(base_dir: &Path) -> io::Result<File> {
             .read(true)
             .write(true)
             .create_new(true)
+            .share_mode(FILE_SHARE_DELETE)
             .attributes(FILE_ATTRIBUTE_TEMPORARY)
             .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
             .open(&candidate)

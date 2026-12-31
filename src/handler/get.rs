@@ -363,27 +363,64 @@ pub(super) async fn serve_open_file(
         if let ContentVersion::Verified(verified) = &version
             && body_snapshot.is_none()
         {
-            match materialize_tokio_file_snapshot(config, &file, req_p, verified).await {
-                BodySnapshotOutcome::Ready(snap) => body_snapshot = Some(snap),
-                BodySnapshotOutcome::Unavailable => version = ContentVersion::Unverified,
-                BodySnapshotOutcome::SourceMutated => {
-                    version = ContentVersion::Unverified;
-                    mutated_mid_request = true;
-                    if let Ok(fresh) = file.metadata().await {
-                        metadata = fresh;
-                        modified = file_time_modified(&metadata);
-                        flen = file_length(&metadata, &req_p);
+            let candidate_tag = verified.quoted_strong_etag();
+            if crate::http_cache::range_matches(req, &candidate_tag, modified) {
+                if crate::http_cache::would_block_preconditions(req, Some(&candidate_tag), modified)
+                {
+                    if verify_tokio_file_still_matches(config, &file, verified).await {
+                        let blocked = crate::http_cache::preconditions(
+                            req,
+                            res,
+                            Some(&candidate_tag),
+                            modified,
+                        );
+                        debug_assert!(blocked);
+                        if blocked {
+                            return;
+                        }
+                    } else {
+                        version = ContentVersion::Unverified;
+                        mutated_mid_request = true;
+                        if let Ok(fresh) = file.metadata().await {
+                            metadata = fresh;
+                            modified = file_time_modified(&metadata);
+                            flen = file_length(&metadata, &req_p);
+                        }
+                    }
+                }
+                if let ContentVersion::Verified(verified) = &version
+                    && body_snapshot.is_none()
+                {
+                    match materialize_tokio_file_snapshot(config, &file, req_p, verified).await {
+                        BodySnapshotOutcome::Ready(snap) => body_snapshot = Some(snap),
+                        BodySnapshotOutcome::Unavailable => version = ContentVersion::Unverified,
+                        BodySnapshotOutcome::SourceMutated => {
+                            version = ContentVersion::Unverified;
+                            mutated_mid_request = true;
+                            if let Ok(fresh) = file.metadata().await {
+                                metadata = fresh;
+                                modified = file_time_modified(&metadata);
+                                flen = file_length(&metadata, &req_p);
+                            }
+                        }
                     }
                 }
             }
         }
+        let range_ok = match &version {
+            ContentVersion::Verified(verified) => {
+                body_snapshot.is_some()
+                    && crate::http_cache::range_matches(
+                        req,
+                        &verified.quoted_strong_etag(),
+                        modified,
+                    )
+            }
+            ContentVersion::Unverified => crate::http_cache::range_matches_unverified(req),
+        };
         let quoted_etag = version
             .quoted_strong_etag()
             .filter(|_| body_snapshot.is_some());
-        let range_ok = match quoted_etag.as_deref() {
-            Some(tag) => crate::http_cache::range_matches(req, tag, modified),
-            None => crate::http_cache::range_matches_unverified(req),
-        };
         if range_ok {
             let blocked = if mutated_mid_request || quoted_etag.is_none() {
                 crate::http_cache::unverified_file_preconditions(
@@ -507,16 +544,39 @@ pub(super) async fn serve_open_file(
     if let ContentVersion::Verified(verified) = &version
         && body_snapshot.is_none()
     {
-        match materialize_tokio_file_snapshot(config, &file, req_p, verified).await {
-            BodySnapshotOutcome::Ready(snap) => body_snapshot = Some(snap),
-            BodySnapshotOutcome::Unavailable => version = ContentVersion::Unverified,
-            BodySnapshotOutcome::SourceMutated => {
+        let candidate_tag = verified.quoted_strong_etag();
+        if crate::http_cache::would_block_preconditions(req, Some(&candidate_tag), modified) {
+            if verify_tokio_file_still_matches(config, &file, verified).await {
+                let blocked =
+                    crate::http_cache::preconditions(req, res, Some(&candidate_tag), modified);
+                debug_assert!(blocked);
+                if blocked {
+                    return;
+                }
+            } else {
                 version = ContentVersion::Unverified;
                 mutated_mid_request = true;
                 if let Ok(fresh) = file.metadata().await {
                     metadata = fresh;
                     modified = file_time_modified(&metadata);
                     flen = file_length(&metadata, &req_p);
+                }
+            }
+        }
+        if let ContentVersion::Verified(verified) = &version
+            && body_snapshot.is_none()
+        {
+            match materialize_tokio_file_snapshot(config, &file, req_p, verified).await {
+                BodySnapshotOutcome::Ready(snap) => body_snapshot = Some(snap),
+                BodySnapshotOutcome::Unavailable => version = ContentVersion::Unverified,
+                BodySnapshotOutcome::SourceMutated => {
+                    version = ContentVersion::Unverified;
+                    mutated_mid_request = true;
+                    if let Ok(fresh) = file.metadata().await {
+                        metadata = fresh;
+                        modified = file_time_modified(&metadata);
+                        flen = file_length(&metadata, &req_p);
+                    }
                 }
             }
         }
@@ -710,9 +770,19 @@ async fn materialize_tokio_file_snapshot(
     let mut std_file = cloned.into_std().await;
     let verified_clone = verified.clone();
     let base_dir = config.snapshot_temp_base_dir();
+    #[cfg(test)]
+    let path_buf = path.to_path_buf();
     let Some(job) = config
         .spawn_read_snapshot(move || {
-            verified_clone.materialize_temp_snapshot(&mut std_file, &base_dir)
+            let outcome = verified_clone.materialize_temp_snapshot(&mut std_file, &base_dir);
+            #[cfg(test)]
+            if matches!(
+                outcome,
+                BodySnapshotOutcome::Ready(VerifiedBodySnapshot::TempFile(_))
+            ) {
+                super::read_snapshot::test_hooks::record_temp_snapshot_copy(&path_buf);
+            }
+            outcome
         })
         .await
     else {
@@ -1162,7 +1232,7 @@ async fn handle_get_file_range(
     );
 
     let content_len = to - from + 1;
-    let seeked_stream = match source {
+    let positioned_stream = match source {
         RangeBodySource::Snapshot(VerifiedBodySnapshot::Inline(bytes)) => {
             Err(bytes.slice(from as usize..=to as usize))
         }
@@ -1210,7 +1280,7 @@ async fn handle_get_file_range(
         .insert(salvo::http::header::ACCEPT_RANGES, "bytes".parse().unwrap());
     res.headers_mut()
         .insert(salvo::http::header::SERVER, USER_AGENT.parse().unwrap());
-    match seeked_stream {
+    match positioned_stream {
         Err(slice) => {
             let mut sender = res.channel();
             tokio::spawn(async move {

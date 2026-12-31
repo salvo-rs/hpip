@@ -105,6 +105,11 @@ fn main() {
             let file_name = format!("bench_{size}.txt");
             let file_path = dir.0.join(&file_name);
             fs::write(&file_path, make_payload(size)).unwrap();
+            if is_bench {
+                // Step past the 100 ms coarse status-change tick window so every
+                // scenario measures steady-state hosted files on an equal footing.
+                std::thread::sleep(std::time::Duration::from_millis(110));
+            }
             let url = format!("http://localhost/{file_name}");
 
             // Prime identity ETag and warm gzip cache.

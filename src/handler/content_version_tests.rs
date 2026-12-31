@@ -8,7 +8,7 @@ use salvo::prelude::*;
 use salvo::test::{RequestBuilder, ResponseExt, TestClient};
 
 use super::read_snapshot::test_hooks::{
-    PostDigestHookGuard, PreSniffHookGuard, SnapshotFailHookGuard,
+    PostDigestHookGuard, PreSniffHookGuard, SnapshotCopyCounterGuard, SnapshotFailHookGuard,
 };
 use crate::config::{AppConfig, EncodingParams};
 use crate::encoding::MidCompressHookGuard;
@@ -1331,6 +1331,33 @@ async fn review_stream_version() {
 }
 
 #[tokio::test]
+async fn review_stream_range_version() {
+    let dir = TestDir::new();
+    let path = dir.path().join("doc.txt");
+    let original = vec![b'a'; 262144];
+    fs::write(&path, &original).unwrap();
+    let service = Service::new(crate::build_router(config(dir.path(), &[])));
+    let tag = format!("\"v1-{}\"", blake3::hash(&original).to_hex());
+    let mut res = TestClient::get("http://localhost/doc.txt")
+        .add_header("Accept-Encoding", "identity", true)
+        .add_header("Range", "bytes=65536-196607", true)
+        .add_header("If-Range", tag.clone(), true)
+        .send(&service)
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::PARTIAL_CONTENT));
+    assert_eq!(res.headers()["etag"], tag);
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&vec![b'b'; original.len()])
+        .unwrap();
+    let bytes = res.take_bytes(None).await.unwrap();
+    assert_eq!(bytes.len(), 131072);
+    assert_eq!(bytes.iter().filter(|&&b| b != b'a').count(), 0);
+}
+
+#[tokio::test]
 async fn large_range_and_conditional_get_stream_immutable_snapshot_across_post_header_overwrite() {
     let dir = TestDir::new();
     let path = dir.path().join("large_range.bin");
@@ -1416,18 +1443,18 @@ async fn snapshot_temp_file_failure_omits_strong_etag_and_evaluates_unverified_p
 
     // 2. Conditional `If-None-Match` with the hash ETag must NOT emit a false 304, while `If-Match`
     //    with a specific strong ETag fails closed with 412.
-    let inm = TestClient::get("http://localhost/degraded.bin")
+    let none_match_res = TestClient::get("http://localhost/degraded.bin")
         .add_header("If-None-Match", &would_be_etag, true)
         .send(&service)
         .await;
-    assert_eq!(inm.status_code, Some(StatusCode::OK));
-    assert!(!inm.headers().contains_key("etag"));
+    assert_eq!(none_match_res.status_code, Some(StatusCode::OK));
+    assert!(!none_match_res.headers().contains_key("etag"));
 
-    let im = TestClient::get("http://localhost/degraded.bin")
+    let match_res = TestClient::get("http://localhost/degraded.bin")
         .add_header("If-Match", &would_be_etag, true)
         .send(&service)
         .await;
-    assert_eq!(im.status_code, Some(StatusCode::PRECONDITION_FAILED));
+    assert_eq!(match_res.status_code, Some(StatusCode::PRECONDITION_FAILED));
 
     // 3. `If-Range` with a strong tag on an unverified response falls back to 200 OK without ETag,
     //    while plain `Range` serves 206 without ETag and enforces `If-Unmodified-Since`.
@@ -1460,4 +1487,102 @@ async fn snapshot_temp_file_failure_omits_strong_etag_and_evaluates_unverified_p
         range_stale_ius.status_code,
         Some(StatusCode::PRECONDITION_FAILED)
     );
+}
+
+#[tokio::test]
+async fn conditional_304_412_and_warm_encoding_with_range_skip_temp_snapshot_copies() {
+    let dir = TestDir::new();
+    let path = dir.path().join("large_cond.txt");
+    let payload = "conditional-and-warm-encoding-precedence-record-0123456789\n".repeat(3_000);
+    assert!(payload.len() > 128 * 1024);
+    fs::write(&path, &payload).unwrap();
+
+    let cfg = config(dir.path(), &[]);
+    let service = Service::new(crate::build_router(cfg.clone()));
+    let copy_counter = SnapshotCopyCounterGuard::install(&path);
+
+    // 1. Unconditional identity GET copies payload once into an immutable temp snapshot.
+    let mut ok_id = TestClient::get("http://localhost/large_cond.txt")
+        .add_header("Accept-Encoding", "identity", true)
+        .send(&service)
+        .await;
+    assert_eq!(ok_id.status_code, Some(StatusCode::OK));
+    let id_etag = ok_id.headers()["etag"].to_str().unwrap().to_owned();
+    assert_eq!(ok_id.take_bytes(None).await.unwrap(), payload.as_bytes());
+    assert_eq!(copy_counter.copies(), 1);
+
+    // 2. Conditional 304 (`If-None-Match`), 412 (`If-Match`), conditional Range 304, and `HEAD`
+    //    must perform ZERO temp snapshot payload copies.
+    let not_modified = TestClient::get("http://localhost/large_cond.txt")
+        .add_header("Accept-Encoding", "identity", true)
+        .add_header("If-None-Match", &id_etag, true)
+        .send(&service)
+        .await;
+    assert_eq!(not_modified.status_code, Some(StatusCode::NOT_MODIFIED));
+    assert_eq!(not_modified.headers()["etag"], id_etag);
+    assert_eq!(copy_counter.copies(), 1);
+
+    let precond_failed = TestClient::get("http://localhost/large_cond.txt")
+        .add_header("Accept-Encoding", "identity", true)
+        .add_header("If-Match", "\"v1-nonmatching\"", true)
+        .send(&service)
+        .await;
+    assert_eq!(
+        precond_failed.status_code,
+        Some(StatusCode::PRECONDITION_FAILED)
+    );
+    assert_eq!(copy_counter.copies(), 1);
+
+    let range_not_modified = TestClient::get("http://localhost/large_cond.txt")
+        .add_header("Accept-Encoding", "identity", true)
+        .add_header("Range", "bytes=0-63", true)
+        .add_header("If-Range", &id_etag, true)
+        .add_header("If-None-Match", &id_etag, true)
+        .send(&service)
+        .await;
+    assert_eq!(
+        range_not_modified.status_code,
+        Some(StatusCode::NOT_MODIFIED)
+    );
+    assert_eq!(copy_counter.copies(), 1);
+
+    let head = TestClient::head("http://localhost/large_cond.txt")
+        .add_header("Accept-Encoding", "identity", true)
+        .send(&service)
+        .await;
+    assert_eq!(head.status_code, Some(StatusCode::OK));
+    assert_eq!(head.headers()["etag"], id_etag);
+    assert_eq!(copy_counter.copies(), 1);
+
+    // 3. Populate warm gzip cache, then hold all 4 `encode_jobs` permits and send `Accept-Encoding:
+    //    gzip, identity;q=0` + `Range: bytes=0-9`: `Accept-Encoding` takes precedence over `Range`,
+    //    hits the warm cache inside `finalize_unlocked` without needing `encode_jobs`, and writes
+    //    zero temp snapshots.
+    let mut cold_gz = TestClient::get("http://localhost/large_cond.txt")
+        .add_header("Accept-Encoding", "gzip", true)
+        .send(&service)
+        .await;
+    assert_eq!(cold_gz.status_code, Some(StatusCode::OK));
+    assert_eq!(cold_gz.headers()["content-encoding"], "gzip");
+    let gz_etag = cold_gz.headers()["etag"].to_str().unwrap().to_owned();
+    assert_eq!(
+        decode_body("gzip", &cold_gz.take_bytes(None).await.unwrap()),
+        payload.as_bytes()
+    );
+    assert_eq!(copy_counter.copies(), 1);
+
+    let _held_encode_permits = cfg.encode_jobs.clone().acquire_many_owned(4).await.unwrap();
+    let mut warm_gz_with_range = TestClient::get("http://localhost/large_cond.txt")
+        .add_header("Accept-Encoding", "gzip, identity;q=0", true)
+        .add_header("Range", "bytes=0-9", true)
+        .send(&service)
+        .await;
+    assert_eq!(warm_gz_with_range.status_code, Some(StatusCode::OK));
+    assert_eq!(warm_gz_with_range.headers()["content-encoding"], "gzip");
+    assert_eq!(warm_gz_with_range.headers()["etag"], gz_etag);
+    assert_eq!(
+        decode_body("gzip", &warm_gz_with_range.take_bytes(None).await.unwrap()),
+        payload.as_bytes()
+    );
+    assert_eq!(copy_counter.copies(), 1);
 }
