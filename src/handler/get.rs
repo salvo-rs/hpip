@@ -12,10 +12,10 @@ use crate::options::WebDavLevel;
 use crate::util::*;
 
 enum GetSnapshot {
-    Response(Response),
+    Response(Box<Response>),
     Json,
     Archive(super::archive::ArchiveType, &'static str),
-    File(super::read_snapshot::OpenedFile),
+    File(Box<super::read_snapshot::OpenedFile>),
     Directory,
 }
 
@@ -42,7 +42,7 @@ pub async fn handle_get(req: &mut Request, depot: &mut Depot, res: &mut Response
         }
     };
     match snapshot {
-        GetSnapshot::Response(response) => *res = response,
+        GetSnapshot::Response(response) => *res = *response,
         GetSnapshot::Json => {
             super::rfsapi::handle_rfsapi_inner(req, res, &config).await;
             crate::http_cache::unversioned_preconditions(req, res);
@@ -51,7 +51,7 @@ pub async fn handle_get(req: &mut Request, depot: &mut Depot, res: &mut Response
             super::archive::serve_archive(req, res, &config, kind, media).await;
         }
         GetSnapshot::File(opened) => {
-            serve_open_file(req, res, &config, opened).await;
+            serve_open_file(req, res, &config, *opened).await;
         }
         GetSnapshot::Directory => {
             match super::read_snapshot::run_metadata(
@@ -79,12 +79,12 @@ pub async fn handle_get(req: &mut Request, depot: &mut Depot, res: &mut Response
 fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapshot {
     let mut res = Response::new();
     if let Some(response) = crate::hoops::auth::check_auth(req, config) {
-        return GetSnapshot::Response(response);
+        return GetSnapshot::Response(Box::new(response));
     }
     let url = req.uri().path().to_owned();
     let Ok(decoded) = percent_encoding::percent_decode_str(&url).decode_utf8() else {
         handle_invalid_url(req, &mut res, config);
-        return GetSnapshot::Response(res);
+        return GetSnapshot::Response(Box::new(res));
     };
     let segments: Vec<_> = url.split('/').filter(|s| !s.is_empty()).collect();
     let (mut path, mut symlink, invalid) = resolve_path(
@@ -94,7 +94,7 @@ fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapsho
     );
     if invalid {
         handle_invalid_url(req, &mut res, config);
-        return GetSnapshot::Response(res);
+        return GetSnapshot::Response(Box::new(res));
     }
     match super::representation::select_pre_open(req, config, &path, symlink) {
         super::representation::PreOpenRepresentation::Resolved(
@@ -107,7 +107,7 @@ fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapsho
             super::representation::Representation::NotAcceptable,
         ) => {
             res.status_code(StatusCode::NOT_ACCEPTABLE);
-            return GetSnapshot::Response(res);
+            return GetSnapshot::Response(Box::new(res));
         }
         super::representation::PreOpenRepresentation::Resolved(
             super::representation::Representation::File,
@@ -130,17 +130,17 @@ fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapsho
             config,
             &logical.to_string_lossy().replace('\\', "/"),
         ) {
-            return GetSnapshot::Response(response);
+            return GetSnapshot::Response(Box::new(response));
         }
         path = candidate;
     }
     if !path.exists() || config.is_symlink_denied(symlink, &path) {
         handle_nonexistent_get(req, &mut res, config, &path, &decoded);
-        return GetSnapshot::Response(res);
+        return GetSnapshot::Response(Box::new(res));
     }
     let Ok(metadata) = path.metadata() else {
         handle_nonexistent_get(req, &mut res, config, &path, &decoded);
-        return GetSnapshot::Response(res);
+        return GetSnapshot::Response(Box::new(res));
     };
     if !is_actually_file(&metadata.file_type(), &path) {
         let Some(index) = index_file(config, &path) else {
@@ -155,11 +155,11 @@ fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapsho
                 .unwrap_or("")
         );
         if let Some(response) = crate::hoops::auth::check_auth_path(req, config, &index_url) {
-            return GetSnapshot::Response(response);
+            return GetSnapshot::Response(Box::new(response));
         }
         if !url.ends_with('/') {
             redirect_index(req, &mut res);
-            return GetSnapshot::Response(res);
+            return GetSnapshot::Response(Box::new(res));
         }
         path = index;
     }
@@ -179,11 +179,11 @@ fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapsho
                     }
                     super::representation::Representation::NotAcceptable => {
                         res.status_code(StatusCode::NOT_ACCEPTABLE);
-                        return GetSnapshot::Response(res);
+                        return GetSnapshot::Response(Box::new(res));
                     }
                 }
             }
-            GetSnapshot::File(opened)
+            GetSnapshot::File(Box::new(opened))
         }
         Err(error) => {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
@@ -196,7 +196,7 @@ fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapsho
             } else {
                 res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
             }
-            GetSnapshot::Response(res)
+            GetSnapshot::Response(Box::new(res))
         }
     }
 }

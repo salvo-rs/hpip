@@ -25,7 +25,7 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
     )
     .await
     {
-        Ok(Ok(opened)) => opened,
+        Ok(Ok(opened)) => *opened,
         Ok(Err(mut response)) => {
             response.body(salvo::http::ResBody::None);
             *res = *response;
@@ -194,7 +194,7 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
 fn select_head_snapshot(
     req: &mut Request,
     config: &Arc<AppConfig>,
-) -> Result<super::read_snapshot::OpenedFile, Box<Response>> {
+) -> Result<Box<super::read_snapshot::OpenedFile>, Box<Response>> {
     let mut res = Response::new();
     if let Some(response) = crate::hoops::auth::check_auth(req, config) {
         res = response;
@@ -314,7 +314,7 @@ fn select_head_snapshot(
                     return Err(response);
                 }
             }
-            Ok(opened)
+            Ok(Box::new(opened))
         }
         Err(_) => {
             res.status_code(StatusCode::NOT_FOUND);
