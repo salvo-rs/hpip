@@ -22,13 +22,21 @@ enum GetSnapshot {
 #[handler]
 pub async fn handle_get(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let config = depot.get_typed::<Arc<AppConfig>>().unwrap().clone();
-    let snapshot = match super::read_snapshot::run(req, &config, select_get_snapshot).await {
-        Ok(snapshot) => snapshot,
-        Err(status) => {
-            res.status_code(status);
-            return;
-        }
-    };
+    let snapshot =
+        match super::read_snapshot::run_then(req, &config, select_get_snapshot, |mut snapshot| {
+            if let GetSnapshot::File(opened) = &mut snapshot {
+                opened.compute_version();
+            }
+            snapshot
+        })
+        .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(status) => {
+                res.status_code(status);
+                return;
+            }
+        };
     match snapshot {
         GetSnapshot::Response(response) => *res = response,
         GetSnapshot::Json => {
@@ -145,7 +153,27 @@ fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapsho
         path = index;
     }
     match super::read_snapshot::OpenedFile::open(config, &path) {
-        Ok(opened) => GetSnapshot::File(opened),
+        Ok(opened) => {
+            if req.headers().contains_key("accept") {
+                match super::representation::select_with_normal_mime(
+                    req,
+                    config,
+                    &opened.mime,
+                    false,
+                ) {
+                    super::representation::Representation::File => {}
+                    super::representation::Representation::Json => return GetSnapshot::Json,
+                    super::representation::Representation::Archive(kind, media) => {
+                        return GetSnapshot::Archive(kind, media);
+                    }
+                    super::representation::Representation::NotAcceptable => {
+                        res.status_code(StatusCode::NOT_ACCEPTABLE);
+                        return GetSnapshot::Response(res);
+                    }
+                }
+            }
+            GetSnapshot::File(opened)
+        }
         Err(error) => {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
                 res.status_code(StatusCode::FORBIDDEN);
@@ -273,24 +301,28 @@ async fn serve_open_file(
     req: &mut Request,
     res: &mut Response,
     config: &Arc<AppConfig>,
-    opened: super::read_snapshot::OpenedFile,
+    mut opened: super::read_snapshot::OpenedFile,
 ) {
+    if opened.version.is_none() {
+        opened.compute_version();
+    }
     let req_p = opened.path.as_path();
-    let metadata = opened.metadata;
+    let mut metadata = opened.metadata;
     let mut file = tokio::fs::File::from_std(opened.source);
     let mime_type = opened.mime;
+    let mut version = opened.version.unwrap_or_default();
+    let mut mutated_mid_request = false;
     let remote = req.remote_addr().to_string();
 
-    let etag = match file_etag(&metadata, &file) {
-        Ok(etag) => etag,
-        Err(_) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            return;
-        }
+    let mut modified = file_time_modified(&metadata);
+    let mut flen = match &version {
+        ContentVersion::Verified(verified) => verified.len,
+        ContentVersion::Unverified => file_length(&metadata, &req_p),
     };
-    let modified = file_time_modified(&metadata);
-    let flen = file_length(&metadata, &req_p);
-    let encoding = file_encoding_candidate(req, config, req_p, flen);
+    let encoding = match &version {
+        ContentVersion::Verified(_) => file_encoding_candidate(req, config, req_p, flen),
+        ContentVersion::Unverified => None,
+    };
     let identity_allowed =
         request_accept_encoding(req).is_none_or(|accept| identity_acceptable(&accept));
     if encoding.is_none() && !identity_allowed {
@@ -310,18 +342,46 @@ async fn serve_open_file(
             .filter(|range| range.starts_with("bytes=") && !range.contains(','))
             .map(str::to_owned)
     {
-        let tag = format!("\"{etag}\"");
-        if crate::http_cache::range_matches(req, &tag, modified) {
-            if crate::http_cache::preconditions(req, res, Some(&tag), modified) {
+        if let ContentVersion::Verified(verified) = &version
+            && verified.inline_bytes.is_none()
+            && HandleStamp::from_tokio_file(&file).await.ok() != Some(verified.stamp)
+        {
+            version = ContentVersion::Unverified;
+            mutated_mid_request = true;
+            if let Ok(fresh) = file.metadata().await {
+                metadata = fresh;
+                modified = file_time_modified(&metadata);
+                flen = file_length(&metadata, &req_p);
+            }
+        }
+        let quoted_etag = version.quoted_strong_etag();
+        let range_ok = match quoted_etag.as_deref() {
+            Some(tag) => crate::http_cache::range_matches(req, tag, modified),
+            None => crate::http_cache::range_matches_unverified(req),
+        };
+        if range_ok {
+            let blocked = if mutated_mid_request || quoted_etag.is_none() {
+                crate::http_cache::unverified_file_preconditions(req, res)
+            } else {
+                crate::http_cache::preconditions(req, res, quoted_etag.as_deref(), modified)
+            };
+            if blocked {
                 return;
             }
+            let inline_bytes = version.verified().and_then(|v| v.inline_bytes.clone());
             handle_get_file_range(
                 req,
                 res,
                 config,
-                req_p,
                 file,
-                (metadata, &mime_type),
+                RangeRepresentation {
+                    path: req_p,
+                    mime_type: &mime_type,
+                    flen,
+                    modified,
+                    quoted_etag: quoted_etag.as_deref(),
+                    inline_bytes,
+                },
                 &range,
             )
             .await;
@@ -340,40 +400,51 @@ async fn serve_open_file(
     );
 
     // Check if we should try encoding
-    if let Some(encoding) = encoding
-        && let Some(encoded) =
-            encoded_file_job(config, &file, req_p, &etag, encoding, &remote).await
-    {
-        let response_etag = format!("\"{}-{}\"", etag, encoding_name(encoding));
-        if crate::http_cache::preconditions(req, res, Some(&response_etag), modified) {
-            return;
+    if let (Some(encoding), Some(verified)) = (encoding, version.verified().cloned()) {
+        match encoded_file_job(config, &file, req_p, &verified, encoding, &remote).await {
+            EncodedOutcome::Encoded(encoded) => {
+                let response_etag = format!("\"{}\"", encoded.etag);
+                if crate::http_cache::preconditions(req, res, Some(&response_etag), modified) {
+                    return;
+                }
+                res.status_code(StatusCode::OK);
+                res.headers_mut().insert(
+                    salvo::http::header::CONTENT_TYPE,
+                    mime_type.parse().unwrap(),
+                );
+                apply_hosted_file_security_headers(res, config, &mime_type);
+                res.headers_mut().insert(
+                    salvo::http::header::CONTENT_ENCODING,
+                    encoding_name(encoding).parse().unwrap(),
+                );
+                res.headers_mut()
+                    .insert(salvo::http::header::ETAG, response_etag.parse().unwrap());
+                res.headers_mut().insert(
+                    salvo::http::header::LAST_MODIFIED,
+                    format_http_date(modified).parse().unwrap(),
+                );
+                res.headers_mut()
+                    .insert(salvo::http::header::ACCEPT_RANGES, "bytes".parse().unwrap());
+                res.headers_mut()
+                    .insert(salvo::http::header::SERVER, USER_AGENT.parse().unwrap());
+                res.headers_mut().insert(
+                    salvo::http::header::CONTENT_LENGTH,
+                    encoded.length.to_string().parse().unwrap(),
+                );
+                stream_file(res, tokio::fs::File::from_std(encoded.file), encoded.length);
+                return;
+            }
+            EncodedOutcome::NotEncoded => {}
+            EncodedOutcome::SourceMutated => {
+                version = ContentVersion::Unverified;
+                mutated_mid_request = true;
+                if let Ok(fresh) = file.metadata().await {
+                    metadata = fresh;
+                    modified = file_time_modified(&metadata);
+                    flen = file_length(&metadata, &req_p);
+                }
+            }
         }
-        res.status_code(StatusCode::OK);
-        res.headers_mut().insert(
-            salvo::http::header::CONTENT_TYPE,
-            mime_type.parse().unwrap(),
-        );
-        apply_hosted_file_security_headers(res, config, &mime_type);
-        res.headers_mut().insert(
-            salvo::http::header::CONTENT_ENCODING,
-            encoding_name(encoding).parse().unwrap(),
-        );
-        res.headers_mut()
-            .insert(salvo::http::header::ETAG, response_etag.parse().unwrap());
-        res.headers_mut().insert(
-            salvo::http::header::LAST_MODIFIED,
-            format_http_date(modified).parse().unwrap(),
-        );
-        res.headers_mut()
-            .insert(salvo::http::header::ACCEPT_RANGES, "bytes".parse().unwrap());
-        res.headers_mut()
-            .insert(salvo::http::header::SERVER, USER_AGENT.parse().unwrap());
-        res.headers_mut().insert(
-            salvo::http::header::CONTENT_LENGTH,
-            encoded.length.to_string().parse().unwrap(),
-        );
-        stream_file(res, tokio::fs::File::from_std(encoded.file), encoded.length);
-        return;
     }
 
     // Serve file without encoding
@@ -383,27 +454,68 @@ async fn serve_open_file(
         res.status_code(StatusCode::NOT_ACCEPTABLE);
         return;
     }
-    if crate::http_cache::preconditions(req, res, Some(&format!("\"{}\"", etag)), modified) {
-        return;
+    if let ContentVersion::Verified(verified) = &version
+        && verified.inline_bytes.is_none()
+        && HandleStamp::from_tokio_file(&file).await.ok() != Some(verified.stamp)
+    {
+        version = ContentVersion::Unverified;
+        mutated_mid_request = true;
+        if let Ok(fresh) = file.metadata().await {
+            metadata = fresh;
+            modified = file_time_modified(&metadata);
+            flen = file_length(&metadata, &req_p);
+        }
     }
-    if encoding.is_some() && file.seek(std::io::SeekFrom::Start(0)).await.is_err() {
-        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+
+    let quoted_etag = version.quoted_strong_etag();
+    let blocked = if mutated_mid_request || quoted_etag.is_none() {
+        crate::http_cache::unverified_file_preconditions(req, res)
+    } else {
+        crate::http_cache::preconditions(req, res, quoted_etag.as_deref(), modified)
+    };
+    if blocked {
         return;
     }
 
-    let inline_bytes = if !is_device(&metadata.file_type()) && flen <= INLINE_IDENTITY_LIMIT {
-        if flen == 0 {
-            Some(salvo::hyper::body::Bytes::new())
-        } else {
-            let mut buf = vec![0u8; flen as usize];
-            if file.read_exact(&mut buf).await.is_err() {
+    let inline_bytes = if let ContentVersion::Verified(verified) = &mut version
+        && let Some(bytes) = verified.inline_bytes.take()
+    {
+        flen = bytes.len() as u64;
+        Some(bytes)
+    } else {
+        if !is_device(&metadata.file_type())
+            && file.seek(std::io::SeekFrom::Start(0)).await.is_err()
+        {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            return;
+        }
+        if !is_device(&metadata.file_type()) && flen <= INLINE_IDENTITY_LIMIT {
+            let mut buf = Vec::with_capacity(flen as usize);
+            if (&mut file)
+                .take(INLINE_IDENTITY_LIMIT + 1)
+                .read_to_end(&mut buf)
+                .await
+                .is_err()
+            {
                 res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
                 return;
             }
-            Some(salvo::hyper::body::Bytes::from(buf))
+            if (buf.len() as u64) <= INLINE_IDENTITY_LIMIT {
+                flen = buf.len() as u64;
+                Some(salvo::hyper::body::Bytes::from(buf))
+            } else {
+                if file.seek(std::io::SeekFrom::Start(0)).await.is_err() {
+                    res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                    return;
+                }
+                if let Ok(fresh) = file.metadata().await {
+                    flen = file_length(&fresh, &req_p);
+                }
+                None
+            }
+        } else {
+            None
         }
-    } else {
-        None
     };
 
     res.status_code(StatusCode::OK);
@@ -412,10 +524,10 @@ async fn serve_open_file(
         mime_type.parse().unwrap(),
     );
     apply_hosted_file_security_headers(res, config, &mime_type);
-    res.headers_mut().insert(
-        salvo::http::header::ETAG,
-        format!("\"{}\"", etag).parse().unwrap(),
-    );
+    if let Some(tag) = quoted_etag {
+        res.headers_mut()
+            .insert(salvo::http::header::ETAG, tag.parse().unwrap());
+    }
     res.headers_mut().insert(
         salvo::http::header::LAST_MODIFIED,
         format_http_date(modified).parse().unwrap(),
@@ -451,31 +563,64 @@ pub(super) fn file_encoding_candidate(
     response_encoding(&request_accept_encoding(req)?)
 }
 
-/// None means the coding requires reading the source to determine its gain.
-/// Some(None) is a current negative cache entry; Some(Some(_)) pins an encoded file.
+pub(super) enum EncodedLookup {
+    Hit(EncodedFile),
+    Negative,
+    Miss,
+    SourceMutated,
+}
+
+pub(super) enum EncodedOutcome {
+    Encoded(EncodedFile),
+    NotEncoded,
+    SourceMutated,
+}
+
+/// Inspect the verified content-digest cache for an already-compressed representation,
+/// re-verifying `source` before reusing any cached hit or negative entry.
 pub(super) fn cached_file_encoding(
     config: &AppConfig,
-    path: &Path,
-    etag: &str,
+    source: &mut std::fs::File,
+    verified: &VerifiedContent,
     encoding: EncodingType,
-) -> Option<Option<EncodedFile>> {
-    let hash = *config
-        .cache_fs_files
-        .read()
-        .ok()?
-        .get(&format!("{}:{etag}", path.display()))?;
-    let cache = config.cache_fs.read().ok()?;
-    let ((path, present, _), atime) = cache.get(&(hash, encoding))?;
-    if *present {
-        let encoded = EncodedFile::open(path)?;
-        atime.store(precise_time_ns(), AtomicOrdering::Relaxed);
-        Some(Some(encoded))
-    } else if precise_time_ns().saturating_sub(atime.load(AtomicOrdering::Relaxed))
-        <= crate::config::NEGATIVE_CACHE_TTL_NS
-    {
-        Some(None)
-    } else {
-        None
+) -> EncodedLookup {
+    if HandleStamp::from_open_file(source).ok() != Some(verified.stamp) {
+        return EncodedLookup::SourceMutated;
+    }
+    let cache_key = config.cache_key(verified.hash, encoding);
+    let entry = {
+        let Ok(cache) = config.cache_fs.read() else {
+            return EncodedLookup::Miss;
+        };
+        match cache.get(&cache_key) {
+            Some(((path, true, expected_size, etag), atime)) => {
+                atime.store(precise_time_ns(), AtomicOrdering::Relaxed);
+                Some(Some((path.clone(), *expected_size, etag.clone())))
+            }
+            Some(((_, false, ..), atime))
+                if precise_time_ns().saturating_sub(atime.load(AtomicOrdering::Relaxed))
+                    <= crate::config::NEGATIVE_CACHE_TTL_NS =>
+            {
+                Some(None)
+            }
+            Some(((_, false, ..), _)) | None => None,
+        }
+    };
+    let Some(entry) = entry else {
+        return EncodedLookup::Miss;
+    };
+    if !verified.matches_open_file(source) {
+        return EncodedLookup::SourceMutated;
+    }
+    match entry {
+        Some((path, expected_size, etag)) => {
+            if let Some(encoded) = EncodedFile::open_cached(&path, expected_size, etag) {
+                EncodedLookup::Hit(encoded)
+            } else {
+                EncodedLookup::Miss
+            }
+        }
+        None => EncodedLookup::Negative,
     }
 }
 
@@ -483,107 +628,143 @@ pub(super) async fn encoded_file_job(
     config: &Arc<AppConfig>,
     source: &tokio::fs::File,
     path: &Path,
-    etag: &str,
+    verified: &VerifiedContent,
     encoding: EncodingType,
     remote: &str,
-) -> Option<EncodedFile> {
-    if let Some(cached) = cached_file_encoding(config, path, etag, encoding) {
-        if cached.is_some() {
-            config.metrics.record_encoded_cache_fs_hit();
-        } else {
-            config.metrics.record_encoded_cache_fs_negative_hit();
-        }
-        return cached;
-    }
+) -> EncodedOutcome {
     let Ok(cloned) = source.try_clone().await else {
         config.metrics.record_encoded_cache_fs_miss();
-        return None;
+        return EncodedOutcome::NotEncoded;
     };
-    let mut source = cloned.into_std().await;
+    let mut std_source = cloned.into_std().await;
+    let lookup_config = config.clone();
+    let lookup_verified = verified.clone();
+    let Ok((mut std_source, lookup)) = tokio::task::spawn_blocking(move || {
+        let lookup =
+            cached_file_encoding(&lookup_config, &mut std_source, &lookup_verified, encoding);
+        (std_source, lookup)
+    })
+    .await
+    else {
+        config.metrics.record_encoded_cache_fs_miss();
+        return EncodedOutcome::NotEncoded;
+    };
+    match lookup {
+        EncodedLookup::Hit(encoded) => {
+            config.metrics.record_encoded_cache_fs_hit();
+            return EncodedOutcome::Encoded(encoded);
+        }
+        EncodedLookup::Negative => {
+            config.metrics.record_encoded_cache_fs_negative_hit();
+            return EncodedOutcome::NotEncoded;
+        }
+        EncodedLookup::SourceMutated => {
+            config.metrics.record_encoded_cache_fs_miss();
+            return EncodedOutcome::SourceMutated;
+        }
+        EncodedLookup::Miss => {}
+    }
     let work_config = config.clone();
     let path = path.to_path_buf();
-    let etag = etag.to_owned();
+    let verified = verified.clone();
     let remote = remote.to_owned();
     let Some(job) = config
         .spawn_encode(move || {
-            try_encoded_file(&work_config, &mut source, &path, &etag, encoding, &remote)
+            try_encoded_file(
+                &work_config,
+                &mut std_source,
+                &path,
+                &verified,
+                encoding,
+                &remote,
+            )
         })
         .await
     else {
         config.metrics.record_encoded_cache_fs_miss();
-        return None;
+        return EncodedOutcome::NotEncoded;
     };
-    job.await.ok().flatten()
+    job.await.unwrap_or(EncodedOutcome::NotEncoded)
 }
 
 fn try_encoded_file(
     config: &AppConfig,
     source: &mut std::fs::File,
     req_p: &Path,
-    etag: &str,
+    verified: &VerifiedContent,
     encoding: EncodingType,
     remote: &str,
-) -> Option<EncodedFile> {
-    // Include the path because metadata tags can collide between different files.
-    let index_key = format!("{}:{etag}", req_p.display());
-    // Check if we have it cached
-    let hash = {
-        let cache = config.cache_fs_files.read().ok()?;
-        cache.get(&index_key).cloned()
-    };
+) -> EncodedOutcome {
+    if HandleStamp::from_open_file(source).ok() != Some(verified.stamp) {
+        config.metrics.record_encoded_cache_fs_miss();
+        return EncodedOutcome::SourceMutated;
+    }
 
-    let hash = match hash {
-        Some(h) => h,
-        None => {
-            let Ok(h) = file_hash_reader(source) else {
-                config.metrics.record_encoded_cache_fs_miss();
-                return None;
-            };
-            config.remember_hash(index_key, h);
-            h
-        }
-    };
-
-    let cache_key = (hash, encoding);
+    let spec = config.encoding_spec(encoding);
+    let cache_key = (verified.hash, spec);
     // Fixed stripes bound coordination metadata while coalescing identical work.
-    let _generation = config.encoding_gates[hash.as_bytes()[0] as usize % 64]
-        .lock()
-        .ok()?;
+    let Ok(_generation) = config.encoding_gates[verified.hash.as_bytes()[0] as usize % 64].lock()
+    else {
+        config.metrics.record_encoded_cache_fs_miss();
+        return EncodedOutcome::NotEncoded;
+    };
 
-    let cached_path = {
-        let cache = config.cache_fs.read().ok()?;
+    if HandleStamp::from_open_file(source).ok() != Some(verified.stamp) {
+        config.metrics.record_encoded_cache_fs_miss();
+        return EncodedOutcome::SourceMutated;
+    }
+
+    let cached_entry = {
+        let Ok(cache) = config.cache_fs.read() else {
+            config.metrics.record_encoded_cache_fs_miss();
+            return EncodedOutcome::NotEncoded;
+        };
         match cache.get(&cache_key) {
-            Some(((path, true, _), atime)) => {
+            Some(((path, true, expected_size, etag), atime)) => {
                 atime.store(precise_time_ns(), AtomicOrdering::Relaxed);
-                Some(path.clone())
+                Some(Some((path.clone(), *expected_size, etag.clone())))
             }
-            Some(((_, false, _), atime))
+            Some(((_, false, ..), atime))
                 if precise_time_ns().saturating_sub(atime.load(AtomicOrdering::Relaxed))
                     <= crate::config::NEGATIVE_CACHE_TTL_NS =>
             {
-                config.metrics.record_encoded_cache_fs_negative_hit();
-                return None;
+                Some(None)
             }
-            Some(((_, false, _), _)) | None => None,
+            Some(((_, false, ..), _)) | None => None,
         }
     };
-    if let Some(path) = cached_path
-        && let Some(encoded) = EncodedFile::open(&path)
-    {
-        config.metrics.record_encoded_cache_fs_hit();
-        return Some(encoded);
+    if let Some(entry) = cached_entry {
+        if !verified.matches_open_file(source) {
+            config.metrics.record_encoded_cache_fs_miss();
+            return EncodedOutcome::SourceMutated;
+        }
+        match entry {
+            Some((path, expected_size, etag)) => {
+                if let Some(encoded) = EncodedFile::open_cached(&path, expected_size, etag) {
+                    config.metrics.record_encoded_cache_fs_hit();
+                    return EncodedOutcome::Encoded(encoded);
+                }
+            }
+            None => {
+                config.metrics.record_encoded_cache_fs_negative_hit();
+                return EncodedOutcome::NotEncoded;
+            }
+        }
     }
 
     config.metrics.record_encoded_cache_fs_miss();
 
     // Encode the file
     config.create_temp_dir(&config.encoded_temp_dir);
-    let temp_dir = &config.encoded_temp_dir.as_ref()?.1;
+    let Some((_, temp_dir)) = config.encoded_temp_dir.as_ref() else {
+        return EncodedOutcome::NotEncoded;
+    };
     static NEXT_ENCODING: AtomicU64 = AtomicU64::new(0);
     let sequence = NEXT_ENCODING.fetch_add(1, AtomicOrdering::Relaxed);
     let mut resp_p = temp_dir.join(format!(
-        "{}-{}-{sequence}",
+        "{}-{}-{}-{sequence}",
         cache_key.0.to_hex(),
+        spec.cache_tag(),
         std::process::id()
     ));
 
@@ -596,22 +777,43 @@ fn try_encoded_file(
     }
 
     let pending = PendingEncoding::new(resp_p.with_extension(format!("{}.partial", enc_ext)));
-    if encode_open_file(source.try_clone().ok()?, pending.path(), encoding) {
-        let resp_meta = pending.path().metadata().ok()?;
-        let resp_len = resp_meta.len();
-        let orig_len = source
-            .metadata()
-            .map(|m| file_length(&m, req_p))
-            .unwrap_or(0);
-        let gain = (orig_len as f64) / (resp_len as f64);
+    let Ok(pre_stamp) = HandleStamp::from_open_file(source) else {
+        return EncodedOutcome::NotEncoded;
+    };
+    if pre_stamp != verified.stamp {
+        return EncodedOutcome::SourceMutated;
+    }
 
-        if gain < MIN_ENCODING_GAIN || resp_len > config.encoded_filesystem_limit {
-            // Not worth keeping
-            config.cache_negative(cache_key);
-            return None;
+    if let Ok(stats) = encode_verified_open_file(source, req_p, pending.path(), spec) {
+        let Ok(post_stamp) = HandleStamp::from_open_file(source) else {
+            return EncodedOutcome::SourceMutated;
+        };
+        if stats.source_len != verified.len
+            || stats.source_hash != verified.hash
+            || pre_stamp != verified.stamp
+            || post_stamp != verified.stamp
+        {
+            return EncodedOutcome::SourceMutated;
+        }
+        if stats.encoded_len == 0 {
+            return EncodedOutcome::NotEncoded;
         }
 
-        if let Some(encoded) = finalize_encoded_file(config, cache_key, pending, resp_p) {
+        let gain = (stats.source_len as f64) / (stats.encoded_len as f64);
+        if gain < MIN_ENCODING_GAIN || stats.encoded_len > config.encoded_filesystem_limit {
+            // Not worth keeping
+            config.cache_negative(cache_key);
+            return EncodedOutcome::NotEncoded;
+        }
+
+        let encoded_etag = format!(
+            "v1-{}-{}",
+            encoding_name(encoding),
+            stats.encoded_hash.to_hex()
+        );
+        if let Some(encoded) =
+            finalize_encoded_file(config, cache_key, pending, resp_p, encoded_etag)
+        {
             log_msg(
                 config.log,
                 &format!(
@@ -621,7 +823,7 @@ fn try_encoded_file(
                     gain * 100.0
                 ),
             );
-            return Some(encoded);
+            return EncodedOutcome::Encoded(encoded);
         }
     }
 
@@ -633,7 +835,7 @@ fn try_encoded_file(
             encoding_name(encoding)
         ),
     );
-    None
+    EncodedOutcome::NotEncoded
 }
 
 trait EncodedFinalizeOps {
@@ -652,11 +854,12 @@ trait EncodedFinalizeOps {
     fn admit_cache(
         &self,
         config: &AppConfig,
-        cache_key: (blake3::Hash, EncodingType),
+        cache_key: crate::config::CacheKey,
         path: PathBuf,
         length: u64,
+        etag: String,
     ) -> bool {
-        config.cache_file(cache_key, path, length)
+        config.cache_file_with_etag(cache_key, path, length, etag)
     }
 }
 
@@ -666,36 +869,45 @@ impl EncodedFinalizeOps for RealEncodedFinalizeOps {}
 
 fn finalize_encoded_file(
     config: &AppConfig,
-    cache_key: (blake3::Hash, EncodingType),
+    cache_key: crate::config::CacheKey,
     pending: PendingEncoding,
     final_path: PathBuf,
+    etag: String,
 ) -> Option<EncodedFile> {
     #[cfg(test)]
     if let Some(ops) = encoding_cleanup_tests::fault_ops_for(config) {
-        return finalize_encoded_file_with(config, cache_key, pending, final_path, &ops);
+        return finalize_encoded_file_with(config, cache_key, pending, final_path, etag, &ops);
     }
     finalize_encoded_file_with(
         config,
         cache_key,
         pending,
         final_path,
+        etag,
         &RealEncodedFinalizeOps,
     )
 }
 
 fn finalize_encoded_file_with<O: EncodedFinalizeOps>(
     config: &AppConfig,
-    cache_key: (blake3::Hash, EncodingType),
+    cache_key: crate::config::CacheKey,
     pending: PendingEncoding,
     final_path: PathBuf,
+    etag: String,
     ops: &O,
 ) -> Option<EncodedFile> {
     // Declare `pending` before `encoded` so reverse local drop order always closes
     // the opened file handle before `PendingEncoding::drop` unlinks `final_path`.
     let mut pending = pending;
     pending.promote_to(&final_path, ops).ok()?;
-    let encoded = EncodedFile::open_with(&final_path, ops)?;
-    if !ops.admit_cache(config, cache_key, final_path, encoded.length) {
+    let encoded = EncodedFile::open_with(&final_path, etag, ops)?;
+    if !ops.admit_cache(
+        config,
+        cache_key,
+        final_path,
+        encoded.length,
+        encoded.etag.clone(),
+    ) {
         drop(encoded);
         return None;
     }
@@ -707,17 +919,19 @@ fn finalize_encoded_file_with<O: EncodedFinalizeOps>(
 pub(super) struct EncodedFile {
     file: std::fs::File,
     pub(super) length: u64,
+    pub(super) etag: String,
 }
 
 impl EncodedFile {
-    fn open(path: &Path) -> Option<Self> {
-        Self::open_with(path, &RealEncodedFinalizeOps)
+    fn open_cached(path: &Path, expected_length: u64, etag: String) -> Option<Self> {
+        let encoded = Self::open_with(path, etag, &RealEncodedFinalizeOps)?;
+        (encoded.length == expected_length).then_some(encoded)
     }
 
-    fn open_with<O: EncodedFinalizeOps>(path: &Path, ops: &O) -> Option<Self> {
+    fn open_with<O: EncodedFinalizeOps>(path: &Path, etag: String, ops: &O) -> Option<Self> {
         let file = ops.open(path).ok()?;
         let length = ops.metadata_len(&file).ok()?;
-        Some(Self { file, length })
+        Some(Self { file, length, etag })
     }
 }
 
@@ -761,26 +975,32 @@ impl Drop for PendingEncoding {
 #[path = "encoding_cleanup_tests.rs"]
 mod encoding_cleanup_tests;
 
+struct RangeRepresentation<'a> {
+    path: &'a Path,
+    mime_type: &'a str,
+    flen: u64,
+    modified: ::time::OffsetDateTime,
+    quoted_etag: Option<&'a str>,
+    inline_bytes: Option<salvo::hyper::body::Bytes>,
+}
+
 async fn handle_get_file_range(
     req: &mut Request,
     res: &mut Response,
     config: &AppConfig,
-    req_p: &Path,
     mut file: tokio::fs::File,
-    representation: (std::fs::Metadata, &str),
+    representation: RangeRepresentation<'_>,
     range_str: &str,
 ) {
-    let (metadata, mime_type) = representation;
+    let RangeRepresentation {
+        path: req_p,
+        mime_type,
+        flen,
+        modified,
+        quoted_etag,
+        inline_bytes,
+    } = representation;
     let remote = req.remote_addr().to_string();
-    let flen = file_length(&metadata, req_p);
-    let etag = match file_etag(&metadata, &file) {
-        Ok(etag) => etag,
-        Err(_) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            return;
-        }
-    };
-    let modified = file_time_modified(&metadata);
 
     let Some((from, to)) = parse_byte_range(range_str, flen) else {
         res.status_code(StatusCode::RANGE_NOT_SATISFIABLE);
@@ -804,7 +1024,7 @@ async fn handle_get_file_range(
     );
 
     let content_len = to - from + 1;
-    if file.seek(std::io::SeekFrom::Start(from)).await.is_err() {
+    if inline_bytes.is_none() && file.seek(std::io::SeekFrom::Start(from)).await.is_err() {
         res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
         return;
     }
@@ -823,10 +1043,10 @@ async fn handle_get_file_range(
         salvo::http::header::CONTENT_LENGTH,
         content_len.to_string().parse().unwrap(),
     );
-    res.headers_mut().insert(
-        salvo::http::header::ETAG,
-        format!("\"{}\"", etag).parse().unwrap(),
-    );
+    if let Some(tag) = quoted_etag {
+        res.headers_mut()
+            .insert(salvo::http::header::ETAG, tag.parse().unwrap());
+    }
     res.headers_mut().insert(
         salvo::http::header::LAST_MODIFIED,
         format_http_date(modified).parse().unwrap(),
@@ -835,7 +1055,15 @@ async fn handle_get_file_range(
         .insert(salvo::http::header::ACCEPT_RANGES, "bytes".parse().unwrap());
     res.headers_mut()
         .insert(salvo::http::header::SERVER, USER_AGENT.parse().unwrap());
-    stream_file(res, file, content_len);
+    if let Some(bytes) = inline_bytes {
+        let slice = bytes.slice(from as usize..=to as usize);
+        let mut sender = res.channel();
+        tokio::spawn(async move {
+            let _ = sender.send_data(slice).await;
+        });
+    } else {
+        stream_file(res, file, content_len);
+    }
 }
 
 /// Normalize one byte range before doing arithmetic or allocating buffers.
@@ -1293,8 +1521,9 @@ fn try_encode_generated_response(
     let accept_enc = request_accept_encoding(req)?;
 
     let encoding = response_encoding(&accept_enc)?;
+    let spec = config.encoding_spec(encoding);
     let hash = blake3::hash(body.as_bytes());
-    let cache_key = (hash, encoding);
+    let cache_key = (hash, spec);
     // Fixed stripes bound coordination metadata while coalescing identical work.
     let _generation = config.encoding_gates[hash.as_bytes()[0] as usize % 64]
         .lock()
@@ -1313,7 +1542,7 @@ fn try_encode_generated_response(
 
     config.metrics.record_encoded_cache_gen_miss();
     // Encode
-    let enc_resp = encode_str(body, encoding)?;
+    let enc_resp = encode_str_with_spec(body, spec)?;
 
     config.cache_generated(cache_key, &enc_resp);
 
@@ -1408,15 +1637,24 @@ mod range_tests {
             for _ in 0..12 {
                 tasks.push(scope.spawn(|| {
                     barrier.wait();
-                    super::try_encoded_file(
+                    let mut file = std::fs::File::open(&path).unwrap();
+                    let meta = file.metadata().unwrap();
+                    let crate::util::ContentVersion::Verified(verified) =
+                        crate::util::ContentVersion::from_open_file(&mut file, &meta).unwrap()
+                    else {
+                        panic!("expected verified file");
+                    };
+                    let super::EncodedOutcome::Encoded(encoded) = super::try_encoded_file(
                         &config,
-                        &mut std::fs::File::open(&path).unwrap(),
+                        &mut file,
                         &path,
-                        "fixture",
+                        &verified,
                         crate::config::EncodingType::Gzip,
                         "test",
-                    )
-                    .unwrap()
+                    ) else {
+                        panic!("expected encoded file");
+                    };
+                    encoded
                 }));
             }
             for task in tasks {
@@ -1432,7 +1670,7 @@ mod range_tests {
         });
         let cache = config.cache_fs.read().unwrap();
         assert_eq!(cache.len(), 1);
-        let ((cached_path, _, size), _) = cache.values().next().unwrap();
+        let ((cached_path, _, size, _), _) = cache.values().next().unwrap();
         assert_eq!(
             config
                 .cache_fs_size
@@ -1534,15 +1772,23 @@ mod range_tests {
         let data = b"payload ".repeat(10_000);
         std::fs::write(&path, &data).unwrap();
         let config = crate::test_support::config(dir.path(), &["--encoded-filesystem", "4096"]);
-        let encoded = super::try_encoded_file(
+        let mut file = std::fs::File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let crate::util::ContentVersion::Verified(verified) =
+            crate::util::ContentVersion::from_open_file(&mut file, &meta).unwrap()
+        else {
+            panic!("expected verified file");
+        };
+        let super::EncodedOutcome::Encoded(encoded) = super::try_encoded_file(
             &config,
-            &mut std::fs::File::open(&path).unwrap(),
+            &mut file,
             &path,
-            "test",
+            &verified,
             crate::config::EncodingType::Gzip,
             "test",
-        )
-        .unwrap();
+        ) else {
+            panic!("expected encoded file");
+        };
         let cached_path = config
             .cache_fs
             .read()
@@ -1861,9 +2107,10 @@ mod snapshot_tests {
                 b"a longer replacement that must not be mixed into the response",
             )
             .unwrap();
-            let opened = std::fs::File::open(&path).unwrap();
+            let mut opened = std::fs::File::open(&path).unwrap();
             let metadata = opened.metadata().unwrap();
-            let tag = format!("\"{}\"", file_etag(&metadata, &opened).unwrap());
+            let version = ContentVersion::from_open_file(&mut opened, &metadata).unwrap();
+            let tag = version.quoted_strong_etag().unwrap();
             std::fs::rename(&replacement, &path).unwrap();
             let mut request = TestClient::get("http://localhost/data.txt").build();
             if let Some(range) = range {
@@ -1884,6 +2131,7 @@ mod snapshot_tests {
                     source: opened,
                     metadata,
                     mime: "text/plain".into(),
+                    version: Some(version),
                 },
             )
             .await;
@@ -1910,18 +2158,24 @@ mod snapshot_tests {
         std::fs::write(&path, &original).unwrap();
         std::fs::write(&replacement, b"different replacement ".repeat(12_000)).unwrap();
         let mut opened = std::fs::File::open(&path).unwrap();
-        let tag = file_etag(&opened.metadata().unwrap(), &opened).unwrap();
+        let meta = opened.metadata().unwrap();
+        let ContentVersion::Verified(verified) =
+            ContentVersion::from_open_file(&mut opened, &meta).unwrap()
+        else {
+            panic!("expected verified file");
+        };
         std::fs::rename(&replacement, &path).unwrap();
         let config = crate::test_support::config(dir.path(), &[]);
-        let encoded = try_encoded_file(
+        let EncodedOutcome::Encoded(encoded) = try_encoded_file(
             &config,
             &mut opened,
             &path,
-            &tag,
+            &verified,
             EncodingType::Gzip,
             "test",
-        )
-        .unwrap();
+        ) else {
+            panic!("expected encoded file");
+        };
         let mut contents = Vec::new();
         std::io::Read::read_to_end(
             &mut flate2::read::GzDecoder::new(encoded.file),
@@ -1934,7 +2188,7 @@ mod snapshot_tests {
                 .cache_fs
                 .read()
                 .unwrap()
-                .contains_key(&(blake3::hash(&original), EncodingType::Gzip))
+                .contains_key(&config.cache_key(blake3::hash(&original), EncodingType::Gzip))
         );
     }
 }

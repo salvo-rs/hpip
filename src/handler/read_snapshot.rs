@@ -17,6 +17,7 @@ pub(super) fn request(req: &Request) -> Request {
     snapshot
 }
 
+#[cfg(test)]
 pub(super) async fn run<R: Send + 'static>(
     req: &Request,
     config: &Arc<AppConfig>,
@@ -26,6 +27,29 @@ pub(super) async fn run<R: Send + 'static>(
         req,
         config,
         move |req, config, _guard| work(req, config),
+        std::time::Duration::from_secs(30),
+        SnapshotPool::Read,
+    )
+    .await
+}
+
+/// Run namespace selection and file open while holding the namespace lock, then
+/// release that lock before finalizing the opened snapshot (such as hashing content)
+/// on the same `read_snapshot_jobs` worker.
+pub(super) async fn run_then<T, R: Send + 'static>(
+    req: &Request,
+    config: &Arc<AppConfig>,
+    locked: impl FnOnce(&mut Request, &Arc<AppConfig>) -> T + Send + 'static,
+    unlocked: impl FnOnce(T) -> R + Send + 'static,
+) -> Result<R, StatusCode> {
+    run_in_pool(
+        req,
+        config,
+        move |req, config, guard| {
+            let selected = locked(req, config);
+            drop(guard);
+            unlocked(selected)
+        },
         std::time::Duration::from_secs(30),
         SnapshotPool::Read,
     )
@@ -138,11 +162,98 @@ async fn snapshot_guard(
     Some(guard)
 }
 
+#[cfg(test)]
+pub(super) mod test_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type HookFn = Arc<dyn Fn(&Path) + Send + Sync>;
+
+    fn pre_sniff_registry() -> &'static Mutex<HashMap<PathBuf, HookFn>> {
+        static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, HookFn>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn post_digest_registry() -> &'static Mutex<HashMap<PathBuf, HookFn>> {
+        static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, HookFn>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn hook_key(path: &Path) -> PathBuf {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            return canon_parent.join(name);
+        }
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    pub struct PreSniffHookGuard {
+        path: PathBuf,
+    }
+
+    impl PreSniffHookGuard {
+        pub fn install(path: &Path, hook: impl Fn(&Path) + Send + Sync + 'static) -> Self {
+            let key = hook_key(path);
+            pre_sniff_registry()
+                .lock()
+                .unwrap()
+                .insert(key.clone(), Arc::new(hook));
+            Self { path: key }
+        }
+    }
+
+    impl Drop for PreSniffHookGuard {
+        fn drop(&mut self) {
+            pre_sniff_registry().lock().unwrap().remove(&self.path);
+        }
+    }
+
+    pub struct PostDigestHookGuard {
+        path: PathBuf,
+    }
+
+    impl PostDigestHookGuard {
+        pub fn install(path: &Path, hook: impl Fn(&Path) + Send + Sync + 'static) -> Self {
+            let key = hook_key(path);
+            post_digest_registry()
+                .lock()
+                .unwrap()
+                .insert(key.clone(), Arc::new(hook));
+            Self { path: key }
+        }
+    }
+
+    impl Drop for PostDigestHookGuard {
+        fn drop(&mut self) {
+            post_digest_registry().lock().unwrap().remove(&self.path);
+        }
+    }
+
+    pub fn run_pre_sniff(path: &Path) {
+        let key = hook_key(path);
+        let hook = pre_sniff_registry().lock().unwrap().get(&key).cloned();
+        if let Some(hook) = hook {
+            hook(path);
+        }
+    }
+
+    pub fn run_post_digest(path: &Path) {
+        let key = hook_key(path);
+        let hook = post_digest_registry().lock().unwrap().get(&key).cloned();
+        if let Some(hook) = hook {
+            hook(path);
+        }
+    }
+}
+
 pub(super) struct OpenedFile {
     pub path: PathBuf,
     pub source: File,
     pub metadata: Metadata,
     pub mime: String,
+    pub version: Option<crate::util::ContentVersion>,
 }
 
 impl OpenedFile {
@@ -156,7 +267,7 @@ impl OpenedFile {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NONBLOCK);
         }
-        let source = options.open(path)?;
+        let mut source = options.open(path)?;
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -172,17 +283,39 @@ impl OpenedFile {
             }
         }
         let metadata = source.metadata()?;
-        let mime = crate::util::guess_mime_type_with_metadata(
+        #[cfg(test)]
+        test_hooks::run_pre_sniff(path);
+        let mime = crate::util::guess_mime_type_open_file(
             path,
+            &mut source,
             &metadata,
             &config.mime_type_overrides,
-        );
+        )?;
         Ok(Self {
             path: path.to_owned(),
             source,
             metadata,
             mime,
+            version: None,
         })
+    }
+
+    /// Compute a verified content snapshot digest on the already-opened handle
+    /// after releasing the namespace lock.
+    pub fn compute_version(&mut self) {
+        let version = match self.source.metadata() {
+            Ok(fresh_meta) => {
+                let computed =
+                    crate::util::ContentVersion::from_open_file(&mut self.source, &fresh_meta)
+                        .unwrap_or(crate::util::ContentVersion::Unverified);
+                self.metadata = self.source.metadata().unwrap_or(fresh_meta);
+                computed
+            }
+            Err(_) => crate::util::ContentVersion::Unverified,
+        };
+        self.version = Some(version);
+        #[cfg(test)]
+        test_hooks::run_post_digest(&self.path);
     }
 }
 

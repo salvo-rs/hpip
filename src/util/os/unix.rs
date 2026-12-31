@@ -40,19 +40,38 @@ pub fn win32_file_attributes(meta: &Metadata, path: &Path) -> u32 {
     attr
 }
 
-/// `st_dev`-`st_ino`-`st_mtime`
-pub fn file_etag(m: &Metadata, _: &impl AsRawFd) -> io::Result<String> {
-    Ok(metadata_etag(m))
+/// Point-in-time identity and inode-change stamp queried from an open file descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandleStamp {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    pub mtime: i64,
+    pub mtime_nsec: i64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
 }
 
-fn metadata_etag(m: &Metadata) -> String {
-    format!("{:x}-{}-{}.{}", m.dev(), m.ino(), m.mtime(), m.mtime_nsec())
-}
+impl HandleStamp {
+    pub fn from_metadata(m: &Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
 
-pub fn path_metadata_and_etag(path: &Path) -> io::Result<(Metadata, String)> {
-    let metadata = fs::metadata(path)?;
-    let etag = metadata_etag(&metadata);
-    Ok((metadata, etag))
+    pub fn from_open_file(file: &File) -> io::Result<Self> {
+        Ok(Self::from_metadata(&file.metadata()?))
+    }
+
+    pub async fn from_tokio_file(file: &tokio::fs::File) -> io::Result<Self> {
+        Ok(Self::from_metadata(&file.metadata().await?))
+    }
 }
 
 /// Check if file is marked executable

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Seek, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use brotli::enc::BrotliCompress as brotli_compress;
@@ -7,7 +7,7 @@ use brotli::enc::backward_references::BrotliEncoderParams;
 use flate2::Compression;
 use flate2::write::{GzEncoder, ZlibEncoder};
 
-use crate::config::EncodingType;
+use crate::config::{EncodingSpec, EncodingType};
 
 /// Accept-Encoding is a list field; repeated lines form one ordered field value.
 pub fn request_accept_encoding(req: &salvo::Request) -> Option<String> {
@@ -102,30 +102,166 @@ pub fn response_encoding(accept: &str) -> Option<EncodingType> {
         .map(|(enc, _)| enc)
 }
 
-/// Encode a string slice using a specified encoding.
-pub fn encode_str(dt: &str, enc: EncodingType) -> Option<Vec<u8>> {
-    match enc {
-        EncodingType::Gzip => encode_str_gzip(dt),
-        EncodingType::Deflate => encode_str_deflate(dt),
-        EncodingType::Brotli => encode_str_brotli(dt),
+/// Encode a string slice using an explicit encoding specification.
+pub fn encode_str_with_spec(dt: &str, spec: EncodingSpec) -> Option<Vec<u8>> {
+    match spec {
+        EncodingSpec::Gzip { level } => encode_str_gzip_level(dt, level),
+        EncodingSpec::Deflate { level } => encode_str_deflate_level(dt, level),
+        EncodingSpec::Brotli { quality, lgwin } => encode_str_brotli_params(dt, quality, lgwin),
     }
 }
 
-/// Encode the already opened input snapshot, never reopening its path.
-pub fn encode_open_file(mut inf: File, op: &Path, enc: EncodingType) -> bool {
-    if inf.rewind().is_err() {
-        return false;
+/// Source and encoded byte digests observed in a single streaming compression pass.
+pub struct EncodedStreamStats {
+    pub source_hash: blake3::Hash,
+    pub source_len: u64,
+    pub encoded_hash: blake3::Hash,
+    pub encoded_len: u64,
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+    bytes_read: u64,
+    #[cfg(test)]
+    first_chunk_hook: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        if count > 0 {
+            self.hasher.update(&buf[..count]);
+            self.bytes_read += count as u64;
+            #[cfg(test)]
+            if let Some(hook) = self.first_chunk_hook.take() {
+                hook();
+            }
+        }
+        Ok(count)
     }
-    let outf = match File::create(op) {
-        Ok(f) => f,
-        Err(_) => return false,
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    hasher: blake3::Hasher,
+    bytes_written: u64,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buf)?;
+        self.hasher.update(&buf[..count]);
+        self.bytes_written += count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod mid_compress_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type HookFn = Arc<dyn Fn(&Path) + Send + Sync>;
+
+    fn registry() -> &'static Mutex<HashMap<PathBuf, HookFn>> {
+        static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, HookFn>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn hook_key(path: &Path) -> PathBuf {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            return canon_parent.join(name);
+        }
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    pub struct MidCompressHookGuard {
+        path: PathBuf,
+    }
+
+    impl MidCompressHookGuard {
+        pub fn install(path: &Path, hook: impl Fn(&Path) + Send + Sync + 'static) -> Self {
+            let key = hook_key(path);
+            registry()
+                .lock()
+                .unwrap()
+                .insert(key.clone(), Arc::new(hook));
+            Self { path: key }
+        }
+    }
+
+    impl Drop for MidCompressHookGuard {
+        fn drop(&mut self) {
+            registry().lock().unwrap().remove(&self.path);
+        }
+    }
+
+    pub fn hook_for(path: &Path) -> Option<Box<dyn FnOnce() + Send>> {
+        let key = hook_key(path);
+        let hook = registry().lock().unwrap().get(&key).cloned()?;
+        let owned_path = path.to_path_buf();
+        Some(Box::new(move || hook(&owned_path)))
+    }
+}
+
+#[cfg(test)]
+pub use mid_compress_hooks::MidCompressHookGuard;
+
+/// Compress an already-opened input file in a single pass while hashing both the
+/// exact input bytes read and the exact compressed bytes written to `op`.
+pub fn encode_verified_open_file(
+    source: &mut File,
+    #[cfg_attr(not(test), allow(unused_variables))] source_path: &Path,
+    op: &Path,
+    spec: EncodingSpec,
+) -> io::Result<EncodedStreamStats> {
+    source.rewind()?;
+    let outf = File::create(op)?;
+    let mut reader = HashingReader {
+        inner: &mut *source,
+        hasher: blake3::Hasher::new(),
+        bytes_read: 0,
+        #[cfg(test)]
+        first_chunk_hook: mid_compress_hooks::hook_for(source_path),
+    };
+    let mut writer = HashingWriter {
+        inner: outf,
+        hasher: blake3::Hasher::new(),
+        bytes_written: 0,
     };
 
-    match enc {
-        EncodingType::Gzip => encode_file_gzip(inf, outf),
-        EncodingType::Deflate => encode_file_deflate(inf, outf),
-        EncodingType::Brotli => encode_file_brotli(inf, outf),
+    match spec {
+        EncodingSpec::Gzip { level } => {
+            write_gzip_level(&mut reader, &mut writer, Compression::new(level))?
+        }
+        EncodingSpec::Deflate { level } => {
+            write_deflate_level(&mut reader, &mut writer, Compression::new(level))?
+        }
+        EncodingSpec::Brotli { quality, lgwin } => {
+            write_brotli_params(&mut reader, &mut writer, brotli_params_with(quality, lgwin))?
+        }
     }
+    writer.flush()?;
+    let source_hash = reader.hasher.finalize();
+    let source_len = reader.bytes_read;
+    let encoded_hash = writer.hasher.finalize();
+    let encoded_len = writer.bytes_written;
+    let _ = source.rewind();
+
+    Ok(EncodedStreamStats {
+        source_hash,
+        source_len,
+        encoded_hash,
+        encoded_len,
+    })
 }
 
 /// Encoding extension for encoded files.
@@ -146,35 +282,28 @@ pub fn encoding_name(enc: EncodingType) -> &'static str {
     }
 }
 
-/// Hash the same opened input that will be compressed, then reset its cursor.
-pub fn file_hash_reader(source: &mut File) -> Result<blake3::Hash, io::Error> {
-    source.rewind()?;
-    let mut ctx = blake3::Hasher::new();
-    io::copy(
-        &mut BufReader::with_capacity(1024 * 1024, &mut *source),
-        &mut ctx,
-    )?;
-    source.rewind()?;
-    Ok(ctx.finalize())
-}
-
 // Gzip
-fn encode_str_gzip(dt: &str) -> Option<Vec<u8>> {
-    let mut cmp = GzEncoder::new(Vec::new(), Compression::default());
+fn encode_str_gzip_level(dt: &str, level: u32) -> Option<Vec<u8>> {
+    let mut cmp = GzEncoder::new(Vec::new(), Compression::new(level));
     cmp.write_all(dt.as_bytes())
         .ok()
         .and_then(|_| cmp.finish().ok())
 }
 
-fn encode_file_gzip(inf: File, outf: File) -> bool {
-    write_gzip(inf, outf).is_ok()
+#[cfg(test)]
+fn write_gzip(input: impl io::Read, output: impl Write) -> io::Result<()> {
+    write_gzip_level(input, output, Compression::default())
 }
 
-fn write_gzip(input: impl io::Read, output: impl Write) -> io::Result<()> {
-    let mut output = BufWriter::with_capacity(1024 * 1024, output);
-    let mut encoder = GzEncoder::new(&mut output, Compression::default());
+fn write_gzip_level(
+    input: impl io::Read,
+    output: impl Write,
+    compression: Compression,
+) -> io::Result<()> {
+    let mut output = BufWriter::with_capacity(256 * 1024, output);
+    let mut encoder = GzEncoder::new(&mut output, compression);
     io::copy(
-        &mut BufReader::with_capacity(1024 * 1024, input),
+        &mut BufReader::with_capacity(64 * 1024, input),
         &mut encoder,
     )?;
     encoder.finish()?;
@@ -183,22 +312,32 @@ fn write_gzip(input: impl io::Read, output: impl Write) -> io::Result<()> {
 }
 
 // Deflate
+#[cfg(test)]
 fn encode_str_deflate(dt: &str) -> Option<Vec<u8>> {
-    let mut cmp = ZlibEncoder::new(Vec::new(), Compression::default());
+    encode_str_deflate_level(dt, Compression::default().level())
+}
+
+fn encode_str_deflate_level(dt: &str, level: u32) -> Option<Vec<u8>> {
+    let mut cmp = ZlibEncoder::new(Vec::new(), Compression::new(level));
     cmp.write_all(dt.as_bytes())
         .ok()
         .and_then(|_| cmp.finish().ok())
 }
 
-fn encode_file_deflate(inf: File, outf: File) -> bool {
-    write_deflate(inf, outf).is_ok()
+#[cfg(test)]
+fn write_deflate(input: impl io::Read, output: impl Write) -> io::Result<()> {
+    write_deflate_level(input, output, Compression::default())
 }
 
-fn write_deflate(input: impl io::Read, output: impl Write) -> io::Result<()> {
-    let mut output = BufWriter::with_capacity(1024 * 1024, output);
-    let mut encoder = ZlibEncoder::new(&mut output, Compression::default());
+fn write_deflate_level(
+    input: impl io::Read,
+    output: impl Write,
+    compression: Compression,
+) -> io::Result<()> {
+    let mut output = BufWriter::with_capacity(256 * 1024, output);
+    let mut encoder = ZlibEncoder::new(&mut output, compression);
     io::copy(
-        &mut BufReader::with_capacity(1024 * 1024, input),
+        &mut BufReader::with_capacity(64 * 1024, input),
         &mut encoder,
     )?;
     encoder.finish()?;
@@ -206,30 +345,41 @@ fn write_deflate(input: impl io::Read, output: impl Write) -> io::Result<()> {
 }
 
 // Brotli
-fn brotli_params() -> BrotliEncoderParams {
+fn brotli_params_with(quality: i32, lgwin: i32) -> BrotliEncoderParams {
     BrotliEncoderParams {
-        quality: 5,
+        quality,
+        lgwin,
         ..Default::default()
     }
 }
 
-fn encode_str_brotli(dt: &str) -> Option<Vec<u8>> {
+fn encode_str_brotli_params(dt: &str, quality: i32, lgwin: i32) -> Option<Vec<u8>> {
     let mut ret = Vec::new();
-    brotli_compress(&mut dt.as_bytes(), &mut ret, &brotli_params())
-        .ok()
-        .map(|_| ret)
-}
-
-fn encode_file_brotli(inf: File, outf: File) -> bool {
-    write_brotli(inf, outf).is_ok()
-}
-
-fn write_brotli(input: impl io::Read, output: impl Write) -> io::Result<()> {
-    let mut output = BufWriter::with_capacity(1024 * 1024, output);
     brotli_compress(
-        &mut BufReader::with_capacity(1024 * 1024, input),
+        &mut dt.as_bytes(),
+        &mut ret,
+        &brotli_params_with(quality, lgwin),
+    )
+    .ok()
+    .map(|_| ret)
+}
+
+#[cfg(test)]
+fn write_brotli(input: impl io::Read, output: impl Write) -> io::Result<()> {
+    let defaults = BrotliEncoderParams::default();
+    write_brotli_params(input, output, brotli_params_with(5, defaults.lgwin))
+}
+
+fn write_brotli_params(
+    input: impl io::Read,
+    output: impl Write,
+    params: BrotliEncoderParams,
+) -> io::Result<()> {
+    let mut output = BufWriter::with_capacity(256 * 1024, output);
+    brotli_compress(
+        &mut BufReader::with_capacity(64 * 1024, input),
         &mut output,
-        &brotli_params(),
+        &params,
     )?;
     output.flush()
 }

@@ -15,6 +15,9 @@ mod representation;
 pub mod rfsapi;
 pub mod webdav;
 
+#[cfg(test)]
+mod content_version_tests;
+
 // Each entry binds one verb to its enablement condition and its handler.
 // Both the root and the wildcard router use the same set as OPTIONS.
 type MethodRoute = (&'static str, bool, fn(Router) -> Router);

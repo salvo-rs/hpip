@@ -118,7 +118,6 @@ pub(super) fn select(req: &Request, config: &AppConfig, path: &Path) -> Represen
     if !req.headers().contains_key("accept") {
         return Representation::File;
     }
-    let preferences = preferences(req);
     let mut missing = false;
     let normal = if path.is_dir() {
         super::get::index_file(config, path)
@@ -152,6 +151,22 @@ pub(super) fn select(req: &Request, config: &AppConfig, path: &Path) -> Represen
             )
         }
     };
+    select_with_normal_mime(req, config, &normal, missing)
+}
+
+/// Re-evaluate `Accept` negotiation against the MIME type sniffed from an
+/// already-opened file handle so path replacement cannot desynchronize
+/// `Accept` checks from `Content-Type` and response bytes.
+pub(super) fn select_with_normal_mime(
+    req: &Request,
+    config: &AppConfig,
+    normal: &str,
+    missing: bool,
+) -> Representation {
+    if !req.headers().contains_key("accept") {
+        return Representation::File;
+    }
+    let preferences = preferences(req);
     let normal: mime::Mime = normal.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
     let mut candidates = vec![(Representation::File, normal, false)];
     candidates.push((Representation::Json, mime::APPLICATION_JSON, true));

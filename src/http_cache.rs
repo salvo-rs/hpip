@@ -15,6 +15,13 @@ pub fn preconditions(
     evaluate_preconditions(req, res, etag, Some(modified))
 }
 
+/// Evaluate preconditions for an existing file whose content version could not
+/// be confirmed (e.g. concurrent in-place write or special file). Strong tags
+/// and restored timestamps must never trigger a false 304.
+pub fn unverified_file_preconditions(req: &Request, res: &mut Response) -> bool {
+    evaluate_preconditions(req, res, None, None)
+}
+
 /// Evaluate conditions for an existing generated representation without a stable
 /// validator. A source file's ETag or timestamp cannot identify JSON or an archive.
 pub fn unversioned_preconditions(req: &Request, res: &mut Response) -> bool {
@@ -115,6 +122,12 @@ pub fn range_matches(req: &Request, etag: &str, modified: OffsetDateTime) -> boo
     }
     request_date(req, "if-range")
         .is_some_and(|date| modified.unix_timestamp() == date.unix_timestamp())
+}
+
+/// Without a verified strong validator, `If-Range` must fall back to a full 200
+/// response rather than risking a mixed partial body; unconditional `Range` proceeds.
+pub fn range_matches_unverified(req: &Request) -> bool {
+    !req.headers().contains_key("if-range")
 }
 
 #[cfg(test)]

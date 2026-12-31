@@ -333,6 +333,7 @@ fn write_propfind_output(
             .collect(),
     };
     let just_names = matches!(variant, PropfindVariant::PropName);
+    let is_allprop = matches!(variant, PropfindVariant::AllProp);
 
     let mut out = initialise_xml_output_with(crate::util::metadata::MetadataBuffer::new(
         crate::util::metadata::MAX_METADATA_BYTES,
@@ -348,7 +349,15 @@ fn write_propfind_output(
 
     let meta = path.metadata()?;
 
-    write_propfind_response(config, &mut out, url, path, &meta, &props, just_names)?;
+    write_propfind_response(
+        config,
+        &mut out,
+        url,
+        path,
+        &meta,
+        &props,
+        (just_names, is_allprop),
+    )?;
 
     // The request handler only accepts Depth 0 and 1. Visit direct children
     // once and let the filesystem resolve each link independently.
@@ -390,7 +399,13 @@ fn write_propfind_output(
                 HREF_SEGMENT,
             ));
             write_propfind_response(
-                config, &mut out, &href, &child, &metadata, &props, just_names,
+                config,
+                &mut out,
+                &href,
+                &child,
+                &metadata,
+                &props,
+                (just_names, is_allprop),
             )?;
         }
     }
@@ -406,7 +421,7 @@ fn write_propfind_response<W: Write>(
     path: &Path,
     meta: &Metadata,
     props: &[XmlName],
-    just_names: bool,
+    (just_names, is_allprop): (bool, bool),
 ) -> Result<(), xml::writer::Error> {
     out.write(XmlWEvent::start_element("D:response"))?;
 
@@ -415,27 +430,39 @@ fn write_propfind_response<W: Write>(
     out.write(XmlWEvent::end_element())?;
 
     let mut missing = Vec::new();
+    let mut emitted_any = false;
     out.write(XmlWEvent::start_element("D:propstat"))?;
     out.write(XmlWEvent::start_element("D:prop"))?;
     for &prop in props {
         if just_names {
+            if prop.namespace == Some(WEBDAV_XML_NAMESPACE_DAV.1)
+                && prop.local_name == "getetag"
+                && (!meta.is_file()
+                    || is_device(&meta.file_type())
+                    || meta.len() >= MAX_VERIFIED_FILE_SIZE)
+            {
+                continue;
+            }
             write_start_prop_element(out, prop)?;
             out.write(XmlWEvent::end_element())?;
-        } else if !write_prop_value(config, out, path, meta, prop)? {
+            emitted_any = true;
+        } else if write_prop_value(config, out, path, meta, prop)? {
+            emitted_any = true;
+        } else if !is_allprop {
             missing.push(prop);
         }
     }
 
     // A missing property belongs only to the 404 propstat. Reuse the open
     // propstat when all properties are missing so there is no empty 200 group.
-    if missing.len() < props.len() {
+    if emitted_any || (is_allprop && missing.is_empty()) {
         finish_propstat(out, "HTTP/1.1 200 OK")?;
         if !missing.is_empty() {
             out.write(XmlWEvent::start_element("D:propstat"))?;
             out.write(XmlWEvent::start_element("D:prop"))?;
         }
     }
-    if !missing.is_empty() || props.is_empty() {
+    if !missing.is_empty() || (!emitted_any && !is_allprop && props.is_empty()) {
         for prop in missing {
             write_start_prop_element(out, prop)?;
             out.write(XmlWEvent::end_element())?;
@@ -493,7 +520,9 @@ fn write_prop_value<W: Write>(
                 )))?;
             }
             "getetag" => {
-                let Ok((_, etag)) = path_metadata_and_etag(path) else {
+                let Ok(Some(etag)) =
+                    path_metadata_and_validator(path).map(|snapshot| snapshot.etag)
+                else {
                     return Ok(false);
                 };
                 out.write(XmlWEvent::start_element((

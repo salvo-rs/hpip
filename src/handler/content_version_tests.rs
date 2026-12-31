@@ -1,0 +1,785 @@
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use salvo::prelude::*;
+use salvo::test::{RequestBuilder, ResponseExt, TestClient};
+
+use super::read_snapshot::test_hooks::{PostDigestHookGuard, PreSniffHookGuard};
+use crate::config::{AppConfig, EncodingParams};
+use crate::encoding::MidCompressHookGuard;
+use crate::options::Options;
+use crate::test_support::{TestDir, config};
+use crate::util::HandleStamp;
+#[cfg(not(windows))]
+use crate::util::set_mtime;
+#[cfg(windows)]
+use crate::util::set_times;
+
+fn decode_body(coding: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    match coding {
+        "identity" => out.extend_from_slice(bytes),
+        "gzip" => {
+            flate2::read::GzDecoder::new(bytes)
+                .read_to_end(&mut out)
+                .unwrap();
+        }
+        "deflate" => {
+            flate2::read::ZlibDecoder::new(bytes)
+                .read_to_end(&mut out)
+                .unwrap();
+        }
+        "br" => {
+            brotli::Decompressor::new(bytes, 4096)
+                .read_to_end(&mut out)
+                .unwrap();
+        }
+        other => panic!("unexpected coding: {other}"),
+    }
+    out
+}
+
+/// Overwrite `path` in-place without unlinking, renaming, or truncating so the
+/// underlying inode / 128-bit Windows FileId and byte length remain identical,
+/// then restore the supplied timestamps.
+fn overwrite_in_place_and_restore_times(
+    path: &Path,
+    new_bytes: &[u8],
+    mtime_ms: u64,
+    #[cfg_attr(not(windows), allow(unused_variables))] ctime_ms: u64,
+) {
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    file.rewind().unwrap();
+    file.write_all(new_bytes).unwrap();
+    file.flush().unwrap();
+    drop(file);
+    #[cfg(windows)]
+    set_times(path, Some(mtime_ms), None, Some(ctime_ms)).unwrap();
+    #[cfg(not(windows))]
+    set_mtime(path, mtime_ms).unwrap();
+}
+
+fn replace_path_atomically(dir: &Path, target: &Path, new_bytes: &[u8], tag: &str) {
+    let staging = dir.join(format!(".test-staging-{tag}"));
+    fs::write(&staging, new_bytes).unwrap();
+    #[cfg(windows)]
+    let _ = fs::remove_file(target);
+    fs::rename(&staging, target).unwrap();
+}
+
+fn extract_propfind_etag(xml: &str) -> Option<String> {
+    use xml::reader::{EventReader, XmlEvent};
+    let mut in_etag = false;
+    for event in EventReader::from_str(xml) {
+        match event.unwrap() {
+            XmlEvent::StartElement { name, .. } if name.local_name == "getetag" => {
+                in_etag = true;
+            }
+            XmlEvent::EndElement { name } if name.local_name == "getetag" => {
+                in_etag = false;
+            }
+            XmlEvent::Characters(value) if in_etag => return Some(value),
+            _ => {}
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn same_length_in_place_overwrite_with_restored_timestamps_updates_all_representations_and_methods()
+ {
+    let dir = TestDir::new();
+    let path = dir.path().join("doc.txt");
+    let content_a = "version-A compressible record payload 0123456789\n".repeat(700);
+    let content_b = "version-B compressible record payload 9876543210\n".repeat(700);
+    assert_eq!(content_a.len(), content_b.len());
+
+    let fixed_mtime_ms = 1_600_000_000_123_u64;
+    let fixed_ctime_ms = 1_590_000_000_456_u64;
+    fs::write(&path, &content_a).unwrap();
+    #[cfg(windows)]
+    set_times(&path, Some(fixed_mtime_ms), None, Some(fixed_ctime_ms)).unwrap();
+    #[cfg(not(windows))]
+    set_mtime(&path, fixed_mtime_ms).unwrap();
+
+    let meta_before = fs::metadata(&path).unwrap();
+    let stamp_before = HandleStamp::from_open_file(&fs::File::open(&path).unwrap()).unwrap();
+
+    let cfg = config(dir.path(), &["-w", "-d"]);
+    let service = Service::new(crate::build_router(cfg));
+
+    let codings = ["identity", "gzip", "deflate", "br"];
+    let mut tags_a = Vec::new();
+    for coding in codings {
+        let mut get = TestClient::get("http://localhost/doc.txt")
+            .add_header("Accept-Encoding", coding, true)
+            .send(&service)
+            .await;
+        assert_eq!(get.status_code, Some(StatusCode::OK), "GET A {coding}");
+        if coding == "identity" {
+            assert!(!get.headers().contains_key("content-encoding"));
+        } else {
+            assert_eq!(get.headers()["content-encoding"], coding);
+        }
+        let etag = get.headers()["etag"].to_str().unwrap().to_owned();
+        assert!(etag.starts_with('"') && !etag.starts_with("W/"), "{etag}");
+        let body = get.take_bytes(None).await.unwrap();
+        assert_eq!(decode_body(coding, &body), content_a.as_bytes());
+
+        // Warm HEAD and If-None-Match match the representation's strong ETag.
+        let head = TestClient::head("http://localhost/doc.txt")
+            .add_header("Accept-Encoding", coding, true)
+            .send(&service)
+            .await;
+        assert_eq!(head.status_code, Some(StatusCode::OK));
+        assert_eq!(head.headers()["etag"], etag);
+
+        let not_modified = TestClient::get("http://localhost/doc.txt")
+            .add_header("Accept-Encoding", coding, true)
+            .add_header("If-None-Match", &etag, true)
+            .send(&service)
+            .await;
+        assert_eq!(not_modified.status_code, Some(StatusCode::NOT_MODIFIED));
+        tags_a.push(etag);
+    }
+
+    // Identity and every compressed representation have distinct strong validators.
+    for i in 0..tags_a.len() {
+        for j in (i + 1)..tags_a.len() {
+            assert_ne!(tags_a[i], tags_a[j], "validators collided: {i} vs {j}");
+        }
+    }
+    // Identity ETag must not trigger 304 on a compressed representation.
+    let cross = TestClient::get("http://localhost/doc.txt")
+        .add_header("Accept-Encoding", "gzip", true)
+        .add_header("If-None-Match", &tags_a[0], true)
+        .send(&service)
+        .await;
+    assert_eq!(cross.status_code, Some(StatusCode::OK));
+
+    // Overwrite in-place with identical length and restore timestamps.
+    overwrite_in_place_and_restore_times(
+        &path,
+        content_b.as_bytes(),
+        fixed_mtime_ms,
+        fixed_ctime_ms,
+    );
+
+    let meta_after = fs::metadata(&path).unwrap();
+    let stamp_after = HandleStamp::from_open_file(&fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(meta_before.len(), meta_after.len());
+    assert_eq!(
+        meta_before.modified().unwrap(),
+        meta_after.modified().unwrap()
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(stamp_before.dev, stamp_after.dev);
+        assert_eq!(stamp_before.ino, stamp_after.ino);
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(stamp_before.identity, stamp_after.identity);
+        assert_eq!(stamp_before.creation_time, stamp_after.creation_time);
+        assert_eq!(stamp_before.last_write_time, stamp_after.last_write_time);
+    }
+
+    // Old tags must never trigger 304 or return stale bytes on GET or HEAD.
+    let mut tags_b = Vec::new();
+    for (coding, old_tag) in codings.into_iter().zip(&tags_a) {
+        let mut head_cond = TestClient::head("http://localhost/doc.txt")
+            .add_header("Accept-Encoding", coding, true)
+            .add_header("If-None-Match", old_tag, true)
+            .send(&service)
+            .await;
+        assert_eq!(
+            head_cond.status_code,
+            Some(StatusCode::OK),
+            "HEAD with old tag returned 304 for {coding}"
+        );
+        assert!(head_cond.take_bytes(None).await.unwrap().is_empty());
+
+        let mut get_cond = TestClient::get("http://localhost/doc.txt")
+            .add_header("Accept-Encoding", coding, true)
+            .add_header("If-None-Match", old_tag, true)
+            .send(&service)
+            .await;
+        assert_eq!(
+            get_cond.status_code,
+            Some(StatusCode::OK),
+            "GET with old tag returned 304 for {coding}"
+        );
+        let new_tag = get_cond.headers()["etag"].to_str().unwrap().to_owned();
+        assert_ne!(&new_tag, old_tag, "ETag did not change for {coding}");
+        let body = get_cond.take_bytes(None).await.unwrap();
+        assert_eq!(
+            decode_body(coding, &body),
+            content_b.as_bytes(),
+            "stale bytes returned for {coding}"
+        );
+
+        let warm_head = TestClient::head("http://localhost/doc.txt")
+            .add_header("Accept-Encoding", coding, true)
+            .send(&service)
+            .await;
+        assert_eq!(warm_head.status_code, Some(StatusCode::OK));
+        assert_eq!(warm_head.headers()["etag"], new_tag);
+
+        let stale_match = TestClient::get("http://localhost/doc.txt")
+            .add_header("Accept-Encoding", coding, true)
+            .add_header("If-Match", old_tag, true)
+            .send(&service)
+            .await;
+        assert_eq!(
+            stale_match.status_code,
+            Some(StatusCode::PRECONDITION_FAILED)
+        );
+        tags_b.push(new_tag);
+    }
+
+    // Range + If-Range: old tag falls back to full 200 OK B; new tag serves 206 B slice.
+    let mut stale_range = TestClient::get("http://localhost/doc.txt")
+        .add_header("Accept-Encoding", "identity", true)
+        .add_header("Range", "bytes=0-15", true)
+        .add_header("If-Range", &tags_a[0], true)
+        .send(&service)
+        .await;
+    assert_eq!(stale_range.status_code, Some(StatusCode::OK));
+    assert_eq!(stale_range.headers()["etag"], tags_b[0]);
+    assert_eq!(
+        stale_range.take_bytes(None).await.unwrap().as_ref(),
+        content_b.as_bytes()
+    );
+
+    let mut fresh_range = TestClient::get("http://localhost/doc.txt")
+        .add_header("Accept-Encoding", "identity", true)
+        .add_header("Range", "bytes=0-15", true)
+        .add_header("If-Range", &tags_b[0], true)
+        .send(&service)
+        .await;
+    assert_eq!(fresh_range.status_code, Some(StatusCode::PARTIAL_CONTENT));
+    assert_eq!(fresh_range.headers()["etag"], tags_b[0]);
+    assert_eq!(
+        fresh_range.take_bytes(None).await.unwrap().as_ref(),
+        &content_b.as_bytes()[..16]
+    );
+
+    // WebDAV PROPFIND getetag matches new identity strong ETag.
+    let mut propfind = RequestBuilder::new("http://localhost/doc.txt", "PROPFIND".parse().unwrap())
+        .add_header("Depth", "0", true)
+        .body(r#"<D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>"#)
+        .send(&service)
+        .await;
+    assert_eq!(propfind.status_code, Some(StatusCode::MULTI_STATUS));
+    let propfind_xml = propfind.take_string().await.unwrap();
+    assert_eq!(
+        extract_propfind_etag(&propfind_xml).as_deref(),
+        Some(tags_b[0].as_str())
+    );
+
+    // WebDAV mutations and HTTP write methods reject old identity ETag with 412.
+    let proppatch_xml = r#"<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:"><D:set><D:prop><Z:Win32LastModifiedTime>2021-01-01T00:00:00Z</Z:Win32LastModifiedTime></D:prop></D:set></D:propertyupdate>"#;
+    for method in ["PROPPATCH", "COPY", "MOVE", "PUT", "DELETE"] {
+        let mut req = RequestBuilder::new("http://localhost/doc.txt", method.parse().unwrap())
+            .add_header("If-Match", &tags_a[0], true);
+        if matches!(method, "COPY" | "MOVE") {
+            req = req.add_header("Destination", "http://localhost/copied.txt", true);
+        } else if method == "PROPPATCH" {
+            req = req
+                .add_header("Content-Type", "application/xml", true)
+                .body(proppatch_xml);
+        } else if method == "PUT" {
+            req = req.body("must not overwrite");
+        }
+        let resp = req.send(&service).await;
+        assert_eq!(
+            resp.status_code,
+            Some(StatusCode::PRECONDITION_FAILED),
+            "{method} accepted stale ETag"
+        );
+    }
+    assert_eq!(fs::read(&path).unwrap(), content_b.as_bytes());
+    assert!(!dir.path().join("copied.txt").exists());
+
+    // Matching current identity ETag succeeds on WebDAV PROPPATCH and COPY.
+    let ok_patch = RequestBuilder::new("http://localhost/doc.txt", "PROPPATCH".parse().unwrap())
+        .add_header("If-Match", &tags_b[0], true)
+        .add_header("Content-Type", "application/xml", true)
+        .body(proppatch_xml)
+        .send(&service)
+        .await;
+    assert_eq!(ok_patch.status_code, Some(StatusCode::MULTI_STATUS));
+
+    let ok_copy = RequestBuilder::new("http://localhost/doc.txt", "COPY".parse().unwrap())
+        .add_header("If-Match", &tags_b[0], true)
+        .add_header("Destination", "http://localhost/copied.txt", true)
+        .send(&service)
+        .await;
+    assert_eq!(ok_copy.status_code, Some(StatusCode::CREATED));
+    assert_eq!(
+        fs::read(dir.path().join("copied.txt")).unwrap(),
+        content_b.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn encoder_parameter_changes_produce_distinct_cached_files_and_strong_validators() {
+    let dir = TestDir::new();
+    let shared_temp = TestDir::new();
+    let path = dir.path().join("structured.txt");
+
+    // Structured text with medium/long-distance repetitions so fast (level 1)
+    // and max-compression (level 9) encoders emit distinct byte streams.
+    let mut text = String::with_capacity(96 * 1024);
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    for i in 0..1_600_u32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        use std::fmt::Write as _;
+        writeln!(
+            &mut text,
+            "section-{:02} entry-{i:04} token-{:04x} shared-phrase-alpha-beta-gamma-delta",
+            i % 37,
+            (state >> 48) as u16,
+        )
+        .unwrap();
+    }
+    fs::write(&path, &text).unwrap();
+
+    let make_config = |params: EncodingParams| {
+        let temp_arg = shared_temp.path().to_string_lossy().into_owned();
+        let opts = Options::parse_test(dir.path(), &["--temp-dir", &temp_arg]).unwrap();
+        let mut cfg = AppConfig::new(&opts);
+        cfg.log = (false, false, false);
+        cfg.encoding_params = params;
+        Arc::new(cfg)
+    };
+
+    let cfg_fast = make_config(EncodingParams {
+        gzip_level: 1,
+        deflate_level: 1,
+        brotli_quality: 1,
+        brotli_lgwin: 20,
+    });
+    let cfg_best = make_config(EncodingParams {
+        gzip_level: 9,
+        deflate_level: 9,
+        brotli_quality: 9,
+        brotli_lgwin: 22,
+    });
+    let svc_fast = Service::new(crate::build_router(cfg_fast.clone()));
+    let svc_best = Service::new(crate::build_router(cfg_best.clone()));
+
+    // Identity ETag depends only on source bytes and stays identical.
+    let id_fast = TestClient::get("http://localhost/structured.txt")
+        .add_header("Accept-Encoding", "identity", true)
+        .send(&svc_fast)
+        .await;
+    let id_best = TestClient::get("http://localhost/structured.txt")
+        .add_header("Accept-Encoding", "identity", true)
+        .send(&svc_best)
+        .await;
+    assert_eq!(id_fast.headers()["etag"], id_best.headers()["etag"]);
+
+    for coding in ["gzip", "deflate", "br"] {
+        let mut resp_fast = TestClient::get("http://localhost/structured.txt")
+            .add_header("Accept-Encoding", coding, true)
+            .send(&svc_fast)
+            .await;
+        assert_eq!(resp_fast.status_code, Some(StatusCode::OK));
+        let tag_fast = resp_fast.headers()["etag"].to_str().unwrap().to_owned();
+        let bytes_fast = resp_fast.take_bytes(None).await.unwrap();
+        assert_eq!(decode_body(coding, &bytes_fast), text.as_bytes());
+
+        let mut resp_best = TestClient::get("http://localhost/structured.txt")
+            .add_header("Accept-Encoding", coding, true)
+            .add_header("If-None-Match", &tag_fast, true)
+            .send(&svc_best)
+            .await;
+        assert_eq!(
+            resp_best.status_code,
+            Some(StatusCode::OK),
+            "old parameter ETag falsely matched new compressed bytes for {coding}"
+        );
+        let tag_best = resp_best.headers()["etag"].to_str().unwrap().to_owned();
+        let bytes_best = resp_best.take_bytes(None).await.unwrap();
+        assert_eq!(decode_body(coding, &bytes_best), text.as_bytes());
+        assert_ne!(
+            bytes_fast.as_ref(),
+            bytes_best.as_ref(),
+            "expected distinct compressed output bytes for {coding}"
+        );
+        assert_ne!(
+            tag_fast, tag_best,
+            "distinct compressed output bytes must have distinct strong ETags for {coding}"
+        );
+
+        // HEAD with the fast ETag against the best-compression service must also return 200 OK.
+        let head_best = TestClient::head("http://localhost/structured.txt")
+            .add_header("Accept-Encoding", coding, true)
+            .add_header("If-None-Match", &tag_fast, true)
+            .send(&svc_best)
+            .await;
+        assert_eq!(head_best.status_code, Some(StatusCode::OK));
+        assert_eq!(head_best.headers()["etag"], tag_best);
+        assert_eq!(
+            head_best.headers()["content-length"],
+            bytes_best.len().to_string()
+        );
+
+        // Both services still serve their own distinct cached representations intact
+        // from the shared encoded temp directory without clobbering each other.
+        let mut again_fast = TestClient::get("http://localhost/structured.txt")
+            .add_header("Accept-Encoding", coding, true)
+            .send(&svc_fast)
+            .await;
+        assert_eq!(again_fast.headers()["etag"], tag_fast);
+        assert_eq!(again_fast.take_bytes(None).await.unwrap(), bytes_fast);
+
+        // Directory listing (generated cache) also honors encoding parameters cleanly.
+        let mut listing_fast = TestClient::get("http://localhost/")
+            .add_header("Accept-Encoding", coding, true)
+            .send(&svc_fast)
+            .await;
+        let mut listing_best = TestClient::get("http://localhost/")
+            .add_header("Accept-Encoding", coding, true)
+            .send(&svc_best)
+            .await;
+        assert_eq!(listing_fast.headers()["content-encoding"], coding);
+        assert_eq!(listing_best.headers()["content-encoding"], coding);
+        let html_fast = decode_body(coding, &listing_fast.take_bytes(None).await.unwrap());
+        let html_best = decode_body(coding, &listing_best.take_bytes(None).await.unwrap());
+        assert_eq!(html_fast, html_best);
+        assert!(String::from_utf8_lossy(&html_fast).contains("structured.txt"));
+    }
+}
+
+#[tokio::test]
+async fn in_place_write_between_digest_and_compression_skips_stale_cache_and_omits_strong_etag() {
+    // 1. Cold cache + in-place overwrite right after snapshot digest and before compression.
+    let dir = TestDir::new();
+    let path = dir.path().join("race.txt");
+    let content_a = "alpha-snapshot-compressible-line-00000000\n".repeat(4_800);
+    let content_b = "bravo-mutated--compressible-line-99999999\n".repeat(4_800);
+    assert_eq!(content_a.len(), content_b.len());
+    assert!(content_a.len() > 192 * 1024);
+
+    let mtime_ms = 1_600_000_000_000_u64;
+    let ctime_ms = 1_595_000_000_000_u64;
+    fs::write(&path, &content_a).unwrap();
+    #[cfg(windows)]
+    set_times(&path, Some(mtime_ms), None, Some(ctime_ms)).unwrap();
+    #[cfg(not(windows))]
+    set_mtime(&path, mtime_ms).unwrap();
+
+    let cfg = config(dir.path(), &[]);
+    let service = Service::new(crate::build_router(cfg.clone()));
+
+    {
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_flag = fired.clone();
+        let body_b = content_b.clone();
+        let _hook = PostDigestHookGuard::install(&path, move |target| {
+            if !fired_flag.swap(true, Ordering::SeqCst) {
+                overwrite_in_place_and_restore_times(target, body_b.as_bytes(), mtime_ms, ctime_ms);
+            }
+        });
+
+        let mut raced = TestClient::get("http://localhost/race.txt")
+            .add_header("Accept-Encoding", "gzip", true)
+            .add_header("If-Modified-Since", "Wed, 01 Jan 2031 00:00:00 GMT", true)
+            .send(&service)
+            .await;
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(raced.status_code, Some(StatusCode::OK));
+        assert!(
+            !raced.headers().contains_key("etag"),
+            "mutated response must not emit an unverified strong ETag"
+        );
+        assert!(!raced.headers().contains_key("content-encoding"));
+        assert_eq!(raced.take_bytes(None).await.unwrap(), content_b.as_bytes());
+        assert!(
+            cfg.cache_fs.read().unwrap().is_empty(),
+            "raced compression must not poison cache_fs"
+        );
+    }
+
+    // Subsequent clean request compresses B and caches it under hash(B).
+    let mut clean_b = TestClient::get("http://localhost/race.txt")
+        .add_header("Accept-Encoding", "gzip", true)
+        .send(&service)
+        .await;
+    assert_eq!(clean_b.status_code, Some(StatusCode::OK));
+    assert_eq!(clean_b.headers()["content-encoding"], "gzip");
+    let etag_gz_b = clean_b.headers()["etag"].to_str().unwrap().to_owned();
+    let decoded_b = decode_body("gzip", &clean_b.take_bytes(None).await.unwrap());
+    assert_eq!(decoded_b, content_b.as_bytes());
+
+    // Restore A in-place: proves hash(A) was never poisoned with B in cache_fs.
+    overwrite_in_place_and_restore_times(&path, content_a.as_bytes(), mtime_ms, ctime_ms);
+    let mut clean_a = TestClient::get("http://localhost/race.txt")
+        .add_header("Accept-Encoding", "gzip", true)
+        .add_header("If-None-Match", &etag_gz_b, true)
+        .send(&service)
+        .await;
+    assert_eq!(clean_a.status_code, Some(StatusCode::OK));
+    assert_eq!(clean_a.headers()["content-encoding"], "gzip");
+    let etag_gz_a = clean_a.headers()["etag"].to_str().unwrap().to_owned();
+    assert_ne!(etag_gz_a, etag_gz_b);
+    let decoded_a = decode_body("gzip", &clean_a.take_bytes(None).await.unwrap());
+    assert_eq!(decoded_a, content_a.as_bytes());
+
+    // 2. Warm cache for A + in-place overwrite to B right after digest(A) and before cache reuse.
+    {
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_flag = fired.clone();
+        let body_b = content_b.clone();
+        let _hook = PostDigestHookGuard::install(&path, move |target| {
+            if !fired_flag.swap(true, Ordering::SeqCst) {
+                overwrite_in_place_and_restore_times(target, body_b.as_bytes(), mtime_ms, ctime_ms);
+            }
+        });
+
+        let mut warm_raced = TestClient::get("http://localhost/race.txt")
+            .add_header("Accept-Encoding", "gzip", true)
+            .add_header("If-None-Match", &etag_gz_a, true)
+            .send(&service)
+            .await;
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(
+            warm_raced.status_code,
+            Some(StatusCode::OK),
+            "old gzip ETag must not trigger 304 after post-digest overwrite"
+        );
+        assert!(!warm_raced.headers().contains_key("etag"));
+        assert!(!warm_raced.headers().contains_key("content-encoding"));
+        assert_eq!(
+            warm_raced.take_bytes(None).await.unwrap(),
+            content_b.as_bytes()
+        );
+    }
+
+    // 3. Mid-stream in-place overwrite during multi-chunk compression (`MidCompressHookGuard`).
+    let dir2 = TestDir::new();
+    let path2 = dir2.path().join("midstream.txt");
+    fs::write(&path2, &content_a).unwrap();
+    #[cfg(windows)]
+    set_times(&path2, Some(mtime_ms), None, Some(ctime_ms)).unwrap();
+    #[cfg(not(windows))]
+    set_mtime(&path2, mtime_ms).unwrap();
+
+    let cfg2 = config(dir2.path(), &[]);
+    let service2 = Service::new(crate::build_router(cfg2.clone()));
+
+    {
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_flag = fired.clone();
+        let body_b = content_b.clone();
+        let _mid_hook = MidCompressHookGuard::install(&path2, move |target| {
+            if !fired_flag.swap(true, Ordering::SeqCst) {
+                overwrite_in_place_and_restore_times(target, body_b.as_bytes(), mtime_ms, ctime_ms);
+            }
+        });
+
+        let mut torn = TestClient::get("http://localhost/midstream.txt")
+            .add_header("Accept-Encoding", "gzip", true)
+            .send(&service2)
+            .await;
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(torn.status_code, Some(StatusCode::OK));
+        assert!(!torn.headers().contains_key("etag"));
+        assert!(!torn.headers().contains_key("content-encoding"));
+        assert_eq!(torn.take_bytes(None).await.unwrap(), content_b.as_bytes());
+        assert!(cfg2.cache_fs.read().unwrap().is_empty());
+        if let Some((_, temp_dir)) = &cfg2.encoded_temp_dir
+            && temp_dir.exists()
+        {
+            assert_eq!(
+                fs::read_dir(temp_dir).unwrap().count(),
+                0,
+                "aborted mid-stream partial encoding must be unlinked"
+            );
+        }
+    }
+
+    // Verify `hash(A)` was not poisoned after the mid-stream abort either.
+    overwrite_in_place_and_restore_times(&path2, content_a.as_bytes(), mtime_ms, ctime_ms);
+    let mut after_mid = TestClient::get("http://localhost/midstream.txt")
+        .add_header("Accept-Encoding", "gzip", true)
+        .send(&service2)
+        .await;
+    assert_eq!(after_mid.status_code, Some(StatusCode::OK));
+    assert_eq!(after_mid.headers()["content-encoding"], "gzip");
+    assert_eq!(after_mid.headers()["etag"], etag_gz_a);
+    assert_eq!(
+        decode_body("gzip", &after_mid.take_bytes(None).await.unwrap()),
+        content_a.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn handle_based_mime_sniffing_stays_pinned_across_pre_sniff_path_replacement() {
+    let dir = TestDir::new();
+    let cfg = config(dir.path(), &["-e"]);
+    let service = Service::new(crate::build_router(cfg));
+
+    // Case 1: Opened handle is extensionless UTF-8 text (> 2048 sample boundary with multibyte
+    // UTF-8), path on disk is replaced with binary bytes BEFORE MIME sniffing runs.
+    let text_path = dir.path().join("extensionless_text");
+    let mut original_text = "a".repeat(2047);
+    original_text.push_str("中文😀 tail beyond 2048-byte sniff window\n");
+    fs::write(&text_path, original_text.as_bytes()).unwrap();
+
+    {
+        let dir_root = dir.path().to_path_buf();
+        let replaced = Arc::new(AtomicBool::new(false));
+        let replaced_flag = replaced.clone();
+        let _guard = PreSniffHookGuard::install(&text_path, move |target| {
+            if !replaced_flag.swap(true, Ordering::SeqCst) {
+                replace_path_atomically(
+                    &dir_root,
+                    target,
+                    b"\x00\xff\xfe\xfdbinary replacement payload",
+                    "to-bin",
+                );
+            }
+        });
+
+        let mut response = TestClient::get("http://localhost/extensionless_text")
+            .add_header("Accept", "text/plain", true)
+            .send(&service)
+            .await;
+        assert!(replaced.load(Ordering::SeqCst));
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        assert_eq!(response.headers()["content-type"], "text/plain");
+        // Must start at byte 0 of the opened text file, unaffected by the 2048+ byte sniff read.
+        assert_eq!(
+            response.take_bytes(None).await.unwrap().as_ref(),
+            original_text.as_bytes()
+        );
+    }
+
+    // Subsequent request sees the binary replacement now at `extensionless_text`.
+    let after_replace = TestClient::get("http://localhost/extensionless_text")
+        .add_header("Accept", "text/plain", true)
+        .send(&service)
+        .await;
+    assert_eq!(after_replace.status_code, Some(StatusCode::NOT_ACCEPTABLE));
+
+    // Case 2: Opened handle is extensionless binary (> 2048 bytes),
+    // path on disk is replaced with plain UTF-8 text BEFORE MIME sniffing runs.
+    let bin_path = dir.path().join("extensionless_bin");
+    let mut original_bin = b"\x89PNG\r\n\x1a\n\x00\x01\x02\xff".to_vec();
+    original_bin.extend(vec![b'Z'; 3000]);
+    fs::write(&bin_path, &original_bin).unwrap();
+
+    {
+        let dir_root = dir.path().to_path_buf();
+        let replaced = Arc::new(AtomicBool::new(false));
+        let replaced_flag = replaced.clone();
+        let _guard = PreSniffHookGuard::install(&bin_path, move |target| {
+            if !replaced_flag.swap(true, Ordering::SeqCst) {
+                replace_path_atomically(
+                    &dir_root,
+                    target,
+                    b"plain utf-8 text replacement after open",
+                    "to-text",
+                );
+            }
+        });
+
+        let mut response = TestClient::get("http://localhost/extensionless_bin")
+            .send(&service)
+            .await;
+        assert!(replaced.load(Ordering::SeqCst));
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/octet-stream"
+        );
+        assert_eq!(
+            response.take_bytes(None).await.unwrap().as_ref(),
+            original_bin.as_slice()
+        );
+    }
+
+    // HEAD also sniffs the opened handle rather than reopening the replaced path.
+    let head_path = dir.path().join("extensionless_head");
+    fs::write(&head_path, b"head text payload").unwrap();
+    {
+        let dir_root = dir.path().to_path_buf();
+        let _guard = PreSniffHookGuard::install(&head_path, move |target| {
+            replace_path_atomically(&dir_root, target, b"\x00\xffbinary", "head-bin");
+        });
+        let head = TestClient::head("http://localhost/extensionless_head")
+            .send(&service)
+            .await;
+        assert_eq!(head.status_code, Some(StatusCode::OK));
+        assert_eq!(head.headers()["content-type"], "text/plain");
+        assert_eq!(head.headers()["content-length"], "17");
+    }
+}
+
+#[tokio::test]
+async fn collections_omit_strong_getetag_and_preserve_existence_preconditions() {
+    let dir = TestDir::new();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/item.txt"), b"hello").unwrap();
+    let service = Service::new(crate::build_router(config(dir.path(), &["-w", "-d"])));
+
+    // AllProp on a collection omits getetag without generating a 404 propstat.
+    let mut allprop = RequestBuilder::new("http://localhost/sub/", "PROPFIND".parse().unwrap())
+        .add_header("Depth", "0", true)
+        .send(&service)
+        .await;
+    assert_eq!(allprop.status_code, Some(StatusCode::MULTI_STATUS));
+    let allprop_xml = allprop.take_string().await.unwrap();
+    assert!(
+        extract_propfind_etag(&allprop_xml).is_none(),
+        "{allprop_xml}"
+    );
+    assert!(!allprop_xml.contains("404 Not Found"), "{allprop_xml}");
+
+    // Explicit getetag query on a collection reports 404 Not Found in propstat.
+    let mut explicit = RequestBuilder::new("http://localhost/sub/", "PROPFIND".parse().unwrap())
+        .add_header("Depth", "0", true)
+        .body(r#"<D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>"#)
+        .send(&service)
+        .await;
+    assert_eq!(explicit.status_code, Some(StatusCode::MULTI_STATUS));
+    let explicit_xml = explicit.take_string().await.unwrap();
+    assert!(explicit_xml.contains("404 Not Found"), "{explicit_xml}");
+
+    // Existence preconditions on an existing collection still treat the collection as present,
+    // while specific strong tag preconditions fail with 412.
+    let patch_xml = r#"<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:"><D:set><D:prop><Z:Win32LastModifiedTime>2020-09-13T12:26:40Z</Z:Win32LastModifiedTime></D:prop></D:set></D:propertyupdate>"#;
+    let specific_match = RequestBuilder::new("http://localhost/sub", "PROPPATCH".parse().unwrap())
+        .add_header("If-Match", "\"v1-nonexistent\"", true)
+        .add_header("Content-Type", "application/xml", true)
+        .body(patch_xml)
+        .send(&service)
+        .await;
+    assert_eq!(
+        specific_match.status_code,
+        Some(StatusCode::PRECONDITION_FAILED)
+    );
+
+    let wildcard_none = RequestBuilder::new("http://localhost/sub", "MKCOL".parse().unwrap())
+        .add_header("If-None-Match", "*", true)
+        .send(&service)
+        .await;
+    assert_eq!(
+        wildcard_none.status_code,
+        Some(StatusCode::PRECONDITION_FAILED)
+    );
+
+    let wildcard_match = RequestBuilder::new("http://localhost/sub", "PROPPATCH".parse().unwrap())
+        .add_header("If-Match", "*", true)
+        .add_header("Content-Type", "application/xml", true)
+        .body(patch_xml)
+        .send(&service)
+        .await;
+    assert_eq!(wildcard_match.status_code, Some(StatusCode::MULTI_STATUS));
+}
