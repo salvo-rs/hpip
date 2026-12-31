@@ -28,6 +28,6 @@ jobs:
           ref: ${{ inputs.checkout_ref || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.0
       - run: cargo install cargo-audit --locked
       - run: python3 .github/scripts/audit_dependencies.py

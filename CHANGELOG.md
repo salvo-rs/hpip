@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Require Rust 1.100 or newer.
+- Use Salvo 2.0.0-rc.5 for the server and tests and mime-infer 6.0.2 for file responses.
+- Generate TLS certificates in memory, expose server metrics and reduce lock contention during WebDAV COPY. (#166)
+- Improve archive streaming, file response validation and temporary file cleanup. (#161, #162, #167)
+
 ## 0.2.4
 
 - Update `salvo` to `2.0.0-rc.4` for both the server and tests.

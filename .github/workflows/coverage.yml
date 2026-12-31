@@ -24,13 +24,13 @@ jobs:
       - uses: ./.github/actions/build-environment
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.0
 
       - name: Install cargo-tarpaulin
-        run: cargo +1.99.0 install --locked cargo-tarpaulin
+        run: cargo +1.100.0 install --locked cargo-tarpaulin
 
       - name: Generate coverage
-        run: cargo +1.99.0 tarpaulin --locked --out xml
+        run: cargo +1.100.0 tarpaulin --locked --out xml
 
       - name: Upload to Codecov
         uses: codecov/codecov-action@v7

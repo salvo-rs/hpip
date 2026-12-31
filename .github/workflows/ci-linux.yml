@@ -50,7 +50,7 @@ jobs:
           cargo +nightly fmt --manifest-path fuzz/Cargo.toml --all --check
 
   test:
-    name: Rust 1.99 checks - ${{ matrix.target }}
+    name: Rust 1.100 checks - ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -67,25 +67,25 @@ jobs:
       - uses: ./.github/actions/build-environment
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.0
           components: clippy
           targets: ${{ matrix.target }}
       - name: Verify Cargo output directory
         shell: bash
         run: |
-          actual=$(cargo +1.99.0 metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          actual=$(cargo +1.100.0 metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
           test "$actual" = "$CARGO_TARGET_DIR"
       - name: Check all targets
-        run: cargo +1.99.0 check --locked --all-targets --target ${{ matrix.target }}
+        run: cargo +1.100.0 check --locked --all-targets --target ${{ matrix.target }}
       - name: Strict Clippy
-        run: cargo +1.99.0 clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+        run: cargo +1.100.0 clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
       - name: Run tests
         timeout-minutes: 20
-        run: cargo +1.99.0 test --locked --all-targets --target ${{ matrix.target }}
+        run: cargo +1.100.0 test --locked --all-targets --target ${{ matrix.target }}
       - name: Check fuzz harness
         run: |
-          cargo +1.99.0 clippy --manifest-path fuzz/Cargo.toml --all-targets --target ${{ matrix.target }} -- -D warnings
-          cargo +1.99.0 test --manifest-path fuzz/Cargo.toml --target ${{ matrix.target }}
+          cargo +1.100.0 clippy --manifest-path fuzz/Cargo.toml --all-targets --target ${{ matrix.target }} -- -D warnings
+          cargo +1.100.0 test --manifest-path fuzz/Cargo.toml --target ${{ matrix.target }}
       - name: Validate delivery scripts
         run: |
           python3 -m unittest discover -s .github/scripts -p 'test_*.py'
@@ -93,7 +93,7 @@ jobs:
           bash -n install.sh
           bash .github/scripts/test-install.sh
       - name: Build release
-        run: cargo +1.99.0 build --locked --release --target ${{ matrix.target }}
+        run: cargo +1.100.0 build --locked --release --target ${{ matrix.target }}
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:

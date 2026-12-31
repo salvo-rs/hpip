@@ -35,7 +35,7 @@ on:
 
 jobs:
   test:
-    name: Rust 1.99 checks - x86_64-pc-windows-msvc
+    name: Rust 1.100 checks - x86_64-pc-windows-msvc
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -43,31 +43,31 @@ jobs:
           ref: ${{ inputs.checkout_ref || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.0
           components: clippy
       - name: Locate Cargo output directory
         id: cargo
         shell: pwsh
         run: |
-          $metadata = cargo +1.99.0 metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $metadata = cargo +1.100.0 metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
           "target=$($metadata.target_directory)" >> $env:GITHUB_OUTPUT
       - name: Check all targets
-        run: cargo +1.99.0 check --locked --all-targets
+        run: cargo +1.100.0 check --locked --all-targets
       - name: Strict Clippy
-        run: cargo +1.99.0 clippy --locked --all-targets -- -D warnings
+        run: cargo +1.100.0 clippy --locked --all-targets -- -D warnings
       - name: Run tests
         timeout-minutes: 20
-        run: cargo +1.99.0 test --locked --all-targets
+        run: cargo +1.100.0 test --locked --all-targets
       - name: Check fuzz harness
         run: |
-          cargo +1.99.0 clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
-          cargo +1.99.0 test --manifest-path fuzz/Cargo.toml
+          cargo +1.100.0 clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+          cargo +1.100.0 test --manifest-path fuzz/Cargo.toml
       - name: Validate Windows installer
         shell: pwsh
         run: ./.github/scripts/test-install.ps1
       - name: Build release
-        run: cargo +1.99.0 build --locked --release --target x86_64-pc-windows-msvc
+        run: cargo +1.100.0 build --locked --release --target x86_64-pc-windows-msvc
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:

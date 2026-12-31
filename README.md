@@ -23,7 +23,7 @@ Quickly host files and directories over HTTP with support for WebDAV, compressio
 
 ## Installation
 
-Rust 1.95 or newer is required. Importing a PKCS12 identity with `--ssl`
+Rust 1.100 or newer is required. Importing a PKCS12 identity with `--ssl`
 requires OpenSSL. The `--gen-ssl` option generates a self-signed localhost
 certificate in memory without OpenSSL. The certificate is valid for 24 hours
 after generation.
