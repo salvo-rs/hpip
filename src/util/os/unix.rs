@@ -40,19 +40,107 @@ pub fn win32_file_attributes(meta: &Metadata, path: &Path) -> u32 {
     attr
 }
 
-/// `st_dev`-`st_ino`-`st_mtime`
-pub fn file_etag(m: &Metadata, _: &impl AsRawFd) -> io::Result<String> {
-    Ok(metadata_etag(m))
+/// Point-in-time identity and inode-change stamp queried from an open file descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandleStamp {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    pub mtime: i64,
+    pub mtime_nsec: i64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
 }
 
-fn metadata_etag(m: &Metadata) -> String {
-    format!("{:x}-{}-{}.{}", m.dev(), m.ino(), m.mtime(), m.mtime_nsec())
+impl HandleStamp {
+    pub fn from_metadata(m: &Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+
+    pub fn from_open_file(file: &File) -> io::Result<Self> {
+        Ok(Self::from_metadata(&file.metadata()?))
+    }
+
+    pub async fn from_tokio_file(file: &tokio::fs::File) -> io::Result<Self> {
+        Ok(Self::from_metadata(&file.metadata().await?))
+    }
+
+    /// Capture a handle stamp for a deferred unlocked open without holding a descriptor.
+    pub fn capture_for_deferred_open(_path: &Path, metadata: &Metadata) -> Option<Self> {
+        Some(Self::from_metadata(metadata))
+    }
+
+    pub fn same_file_identity(&self, other: &Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+
+    /// Compare identity, size, and modification time while ignoring `st_ctime`
+    /// updates caused by `unlink`, `rename`, `link`, or `chmod` on an open inode.
+    pub fn same_data_metadata(&self, other: &Self) -> bool {
+        self.same_file_identity(other)
+            && self.len == other.len
+            && self.mtime == other.mtime
+            && self.mtime_nsec == other.mtime_nsec
+    }
+
+    /// Returns true when `st_ctime` is recent enough that a subsequent mutation
+    /// and timestamp restore could share the same coarse kernel clock tick.
+    pub fn is_within_coarse_window(&self) -> bool {
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return true;
+        };
+        if self.ctime < 0 || self.ctime_nsec < 0 {
+            return true;
+        }
+        let stamp_ns = u128::from(self.ctime as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u128::from(self.ctime_nsec as u64));
+        now.as_nanos() <= stamp_ns.saturating_add(100_000_000)
+    }
 }
 
-pub fn path_metadata_and_etag(path: &Path) -> io::Result<(Metadata, String)> {
-    let metadata = fs::metadata(path)?;
-    let etag = metadata_etag(&metadata);
-    Ok((metadata, etag))
+/// Create an anonymous read/write temporary file (`0600`) inside `base_dir`,
+/// unlinking its directory entry immediately so zero orphan files can outlive
+/// the returned file descriptor.
+pub fn open_anonymous_temp_file(base_dir: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::create_dir_all(base_dir)?;
+    for _ in 0..4 {
+        let mut rnd = [0_u8; 16];
+        getrandom::fill(&mut rnd)
+            .map_err(|err| io::Error::other(format!("getrandom failed: {err}")))?;
+        let candidate = base_dir.join(format!(".hpip-snap-{:032x}.tmp", u128::from_le_bytes(rnd)));
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                if let Err(err) = fs::remove_file(&candidate) {
+                    drop(file);
+                    return Err(err);
+                }
+                return Ok(file);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique snapshot temporary file",
+    ))
 }
 
 /// Check if file is marked executable

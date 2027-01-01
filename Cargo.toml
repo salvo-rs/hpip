@@ -62,5 +62,9 @@ path = "src/lib.rs"
 name = "hpip"
 path = "src/main.rs"
 
+[[bench]]
+name = "large_file_snapshot"
+harness = false
+
 [profile.release]
 lto = true

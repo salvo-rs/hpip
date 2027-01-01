@@ -12,8 +12,20 @@ pub(crate) struct UnresolvedFileEncoding;
 #[handler]
 pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let config = depot.get_typed::<Arc<AppConfig>>().unwrap().clone();
-    let opened = match super::read_snapshot::run(req, &config, select_head_snapshot).await {
-        Ok(Ok(opened)) => opened,
+    let opened = match super::read_snapshot::run_then(
+        req,
+        &config,
+        select_head_snapshot,
+        |work_req, work_config, mut selected| {
+            if let Ok(opened) = &mut selected {
+                opened.finalize_unlocked(work_req, work_config, false);
+            }
+            selected
+        },
+    )
+    .await
+    {
+        Ok(Ok(opened)) => *opened,
         Ok(Err(mut response)) => {
             response.body(salvo::http::ResBody::None);
             *res = *response;
@@ -26,27 +38,27 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
     };
     let path = opened.path;
     let mime_type = opened.mime;
-    let metadata = opened.metadata;
+    let mut metadata = opened.metadata;
     let source = tokio::fs::File::from_std(opened.source);
-    let etag = match file_etag(&metadata, &source) {
-        Ok(etag) => etag,
-        Err(_) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            return;
-        }
-    };
-    let mut response_etag = Some(format!("\"{etag}\""));
-    let mut length = Some(file_length(&metadata, &path));
+    let mut version = opened.version;
+    let precomputed_encoding = opened.encoding_candidate;
+    let mut mutated_mid_request = false;
+    let mut response_etag = version.quoted_strong_etag();
+    let mut length = Some(match &version {
+        ContentVersion::Verified(verified) => verified.len,
+        ContentVersion::Unverified => file_length(&metadata, &path),
+    });
     let identity_allowed = crate::encoding::request_accept_encoding(req)
         .is_none_or(|accept| crate::encoding::identity_acceptable(&accept));
-    if let Some(encoding) =
-        super::get::file_encoding_candidate(req, &config, &path, length.unwrap())
+    if let (Some(verified), Some((encoding, mut lookup))) =
+        (version.verified().cloned(), precomputed_encoding)
     {
-        let mut cached = super::get::cached_file_encoding(&config, &path, &etag, encoding);
-        match &cached {
-            Some(Some(_)) => config.metrics.record_encoded_cache_fs_hit(),
-            Some(None) => config.metrics.record_encoded_cache_fs_negative_hit(),
-            None => {}
+        match &lookup {
+            super::get::EncodedLookup::Hit(_) => config.metrics.record_encoded_cache_fs_hit(),
+            super::get::EncodedLookup::Negative => {
+                config.metrics.record_encoded_cache_fs_negative_hit()
+            }
+            super::get::EncodedLookup::Miss | super::get::EncodedLookup::SourceMutated => {}
         }
         let specific_tag = ["if-match", "if-none-match"].iter().any(|name| {
             crate::util::entity_tag::request_tag_field(req, name)
@@ -63,36 +75,57 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
             ]
             .iter()
             .any(|name| req.headers().contains_key(*name));
-        if cached.is_none() && (specific_tag || conditional_without_identity) {
+        if matches!(lookup, super::get::EncodedLookup::Miss)
+            && (specific_tag || conditional_without_identity)
+        {
             // Specific tag conditions need the actual selected coding, even
             // when this HEAD is the first request after the cache was lost.
             // Resolve wildcard/date conditions too when identity cannot be sent,
             // since a coding failure must win over a conditional 304 or 412.
             // Ordinary cold HEAD requests still avoid all encoding work.
-            cached = Some(
-                super::get::encoded_file_job(
-                    &config,
-                    &source,
-                    &path,
-                    &etag,
-                    encoding,
-                    &req.remote_addr().to_string(),
-                )
-                .await,
-            );
-        } else if cached.is_none() {
+            lookup = match super::get::cold_encoded_file_job(
+                &config,
+                &source,
+                &path,
+                &verified,
+                encoding,
+                &req.remote_addr().to_string(),
+            )
+            .await
+            {
+                super::get::EncodedOutcome::Encoded(encoded) => {
+                    super::get::EncodedLookup::Hit(encoded)
+                }
+                super::get::EncodedOutcome::NotEncoded => super::get::EncodedLookup::Negative,
+                super::get::EncodedOutcome::SourceMutated => {
+                    super::get::EncodedLookup::SourceMutated
+                }
+            };
+        } else if matches!(
+            lookup,
+            super::get::EncodedLookup::Miss | super::get::EncodedLookup::SourceMutated
+        ) {
             config.metrics.record_encoded_cache_fs_miss();
         }
-        match cached {
-            Some(Some(encoded)) => {
+        match lookup {
+            super::get::EncodedLookup::Hit(encoded) => {
                 let coding = crate::encoding::encoding_name(encoding);
-                response_etag = Some(format!("\"{etag}-{coding}\""));
+                response_etag = Some(format!("\"{}\"", encoded.etag));
                 length = Some(encoded.length);
                 res.headers_mut()
                     .insert("content-encoding", coding.parse().unwrap());
             }
-            Some(None) => {}
-            None => {
+            super::get::EncodedLookup::Negative => {}
+            super::get::EncodedLookup::SourceMutated => {
+                version = ContentVersion::Unverified;
+                mutated_mid_request = true;
+                response_etag = None;
+                if let Ok(fresh) = source.metadata().await {
+                    metadata = fresh;
+                }
+                length = Some(file_length(&metadata, &path));
+            }
+            super::get::EncodedLookup::Miss => {
                 // Neither claim identity nor create an encoding just to answer HEAD.
                 response_etag = None;
                 length = None;
@@ -100,18 +133,38 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
             }
         }
     }
+    if let ContentVersion::Verified(verified) = &version
+        && !res.headers().contains_key("content-encoding")
+        && length.is_some()
+        && verified.inline_bytes.is_none()
+        && !super::get::verify_tokio_file_still_matches(&config, &source, verified).await
+    {
+        version = ContentVersion::Unverified;
+        mutated_mid_request = true;
+        response_etag = None;
+        if let Ok(fresh) = source.metadata().await {
+            metadata = fresh;
+        }
+        length = Some(file_length(&metadata, &path));
+    }
     // Resolve a known identity-only negotiation failure before any condition.
     // Ordinary cold HEADs may still omit fields whose coding requires body reads.
     if length.is_some() && !res.headers().contains_key("content-encoding") && !identity_allowed {
         res.status_code(StatusCode::NOT_ACCEPTABLE);
         return;
     }
-    if crate::http_cache::preconditions(
-        req,
-        res,
-        response_etag.as_deref(),
-        file_time_modified(&metadata),
-    ) {
+    let modified = file_time_modified(&metadata);
+    let blocked = if mutated_mid_request || version.verified().is_none() {
+        crate::http_cache::unverified_file_preconditions(
+            req,
+            res,
+            Some(modified),
+            mutated_mid_request,
+        )
+    } else {
+        crate::http_cache::preconditions(req, res, response_etag.as_deref(), modified)
+    };
+    if blocked {
         return;
     }
     res.status_code(StatusCode::OK);
@@ -141,7 +194,7 @@ pub async fn handle_head(req: &mut Request, depot: &mut Depot, res: &mut Respons
 fn select_head_snapshot(
     req: &mut Request,
     config: &Arc<AppConfig>,
-) -> Result<super::read_snapshot::OpenedFile, Box<Response>> {
+) -> Result<Box<super::read_snapshot::OpenedFile>, Box<Response>> {
     let mut res = Response::new();
     if let Some(response) = crate::hoops::auth::check_auth(req, config) {
         res = response;
@@ -166,53 +219,12 @@ fn select_head_snapshot(
 
     // These GET representations inspect the original resource; extension and
     // default-index selection applies only to ordinary file responses.
-    let representation = super::representation::select(req, config, &path);
-    if representation == super::representation::Representation::NotAcceptable {
-        res.status_code(StatusCode::NOT_ACCEPTABLE);
-        return Err(Box::new(res));
-    }
-    if representation == super::representation::Representation::Json {
-        res.status_code(
-            if !path.exists() || config.is_symlink_denied(symlink, &path) {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::OK
-            },
-        );
-        res.headers_mut()
-            .insert("content-type", "application/json".parse().unwrap());
-        crate::http_cache::unversioned_preconditions(req, &mut res);
-        return Err(Box::new(res));
-    }
-    if let super::representation::Representation::Archive(_, media) = representation {
-        // Descendant-policy walks keep their existing general-worker admission,
-        // but run inline in this snapshot instead of nesting a blocking job.
-        let _authorization = if config.path_auth_data.is_empty() {
-            None
-        } else {
-            match config.blocking_jobs.clone().try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => {
-                    config.metrics.record_service_unavailable();
-                    res.status_code(StatusCode::SERVICE_UNAVAILABLE);
-                    return Err(Box::new(res));
-                }
-            }
-        };
-        if let Some(response) = crate::hoops::auth::check_tree_auth(req, config, req.uri().path()) {
-            res = response;
-            res.body(salvo::http::ResBody::None);
-            return Err(Box::new(res));
-        }
-        if !path.exists() || config.is_symlink_denied(symlink, &path) {
-            res.status_code(StatusCode::NOT_FOUND);
-            return Err(Box::new(res));
-        }
-        res.status_code(StatusCode::OK);
-        res.headers_mut()
-            .insert("content-type", media.parse().unwrap());
-        crate::http_cache::unversioned_preconditions(req, &mut res);
-        return Err(Box::new(res));
+    if let super::representation::PreOpenRepresentation::Resolved(representation) =
+        super::representation::select_pre_open(req, config, &path, symlink)
+        && let Some(response) =
+            head_non_file_representation(req, config, symlink, &path, representation)
+    {
+        return Err(response);
     }
 
     if !path.exists()
@@ -283,10 +295,94 @@ fn select_head_snapshot(
             return Err(Box::new(res));
         }
     }
-    super::read_snapshot::OpenedFile::open(config, &path).map_err(|_| {
+    let opened = super::read_snapshot::OpenedFile::open(config, &path).map_err(|_| {
         res.status_code(StatusCode::NOT_FOUND);
-        Box::new(res)
-    })
+        Box::new(Response::new())
+    });
+    match opened {
+        Ok(opened) => {
+            if req.headers().contains_key("accept") {
+                let reselected = super::representation::select_with_normal_mime(
+                    req,
+                    config,
+                    &opened.mime,
+                    false,
+                );
+                if let Some(response) =
+                    head_non_file_representation(req, config, symlink, &path, reselected)
+                {
+                    return Err(response);
+                }
+            }
+            Ok(Box::new(opened))
+        }
+        Err(_) => {
+            res.status_code(StatusCode::NOT_FOUND);
+            Err(Box::new(res))
+        }
+    }
+}
+
+fn head_non_file_representation(
+    req: &mut Request,
+    config: &AppConfig,
+    symlink: bool,
+    path: &std::path::Path,
+    representation: super::representation::Representation,
+) -> Option<Box<Response>> {
+    let mut res = Response::new();
+    match representation {
+        super::representation::Representation::File => None,
+        super::representation::Representation::NotAcceptable => {
+            res.status_code(StatusCode::NOT_ACCEPTABLE);
+            Some(Box::new(res))
+        }
+        super::representation::Representation::Json => {
+            res.status_code(
+                if !path.exists() || config.is_symlink_denied(symlink, path) {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::OK
+                },
+            );
+            res.headers_mut()
+                .insert("content-type", "application/json".parse().unwrap());
+            crate::http_cache::unversioned_preconditions(req, &mut res);
+            Some(Box::new(res))
+        }
+        super::representation::Representation::Archive(_, media) => {
+            // Descendant-policy walks keep their existing general-worker admission,
+            // but run inline in this snapshot instead of nesting a blocking job.
+            let _authorization = if config.path_auth_data.is_empty() {
+                None
+            } else {
+                match config.blocking_jobs.clone().try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        config.metrics.record_service_unavailable();
+                        res.status_code(StatusCode::SERVICE_UNAVAILABLE);
+                        return Some(Box::new(res));
+                    }
+                }
+            };
+            if let Some(response) =
+                crate::hoops::auth::check_tree_auth(req, config, req.uri().path())
+            {
+                res = response;
+                res.body(salvo::http::ResBody::None);
+                return Some(Box::new(res));
+            }
+            if !path.exists() || config.is_symlink_denied(symlink, path) {
+                res.status_code(StatusCode::NOT_FOUND);
+                return Some(Box::new(res));
+            }
+            res.status_code(StatusCode::OK);
+            res.headers_mut()
+                .insert("content-type", media.parse().unwrap());
+            crate::http_cache::unversioned_preconditions(req, &mut res);
+            Some(Box::new(res))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -435,6 +531,7 @@ mod tests {
         assert_eq!(cold.status_code, Some(StatusCode::OK));
         assert!(!cold.headers().contains_key("etag"));
         assert!(config.cache_fs_files.read().unwrap().is_empty());
+        assert!(config.cache_fs.read().unwrap().is_empty());
         let direct = TestClient::get("http://localhost/folder/index.html")
             .add_header("Accept-Encoding", "gzip,identity;q=0", true)
             .send(&service)
@@ -519,6 +616,7 @@ mod tests {
         }
         assert!(cold.take_bytes(None).await.unwrap().is_empty());
         assert!(config.cache_fs_files.read().unwrap().is_empty());
+        assert!(config.cache_fs.read().unwrap().is_empty());
         let get = TestClient::get("http://localhost/file.txt")
             .add_header("Accept-Encoding", "gzip,identity;q=0", true)
             .send(&service)

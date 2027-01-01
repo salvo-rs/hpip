@@ -14,7 +14,8 @@ pub const MAX_CACHE_ENTRIES: usize = 4096;
 pub const NEGATIVE_CACHE_TTL_NS: u64 = 300 * 1_000_000_000;
 pub const BLOCKING_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
-pub type CacheT<Cnt> = HashMap<(blake3::Hash, EncodingType), (Cnt, AtomicU64)>;
+pub type CacheKey = (blake3::Hash, EncodingSpec);
+pub type CacheT<Cnt> = HashMap<CacheKey, (Cnt, AtomicU64)>;
 
 /// Point-in-time snapshot of [`ServerMetrics`] counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -113,6 +114,87 @@ pub enum EncodingType {
     Brotli,
 }
 
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub struct EncodingParams {
+    pub gzip_level: u32,
+    pub deflate_level: u32,
+    pub brotli_quality: i32,
+    pub brotli_lgwin: i32,
+}
+
+impl Default for EncodingParams {
+    fn default() -> Self {
+        Self {
+            gzip_level: flate2::Compression::default().level(),
+            deflate_level: flate2::Compression::default().level(),
+            brotli_quality: 5,
+            brotli_lgwin: brotli::enc::backward_references::BrotliEncoderParams::default().lgwin,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub enum EncodingSpec {
+    Gzip { level: u32 },
+    Deflate { level: u32 },
+    Brotli { quality: i32, lgwin: i32 },
+}
+
+impl EncodingSpec {
+    pub fn from_type(encoding: EncodingType, params: &EncodingParams) -> Self {
+        match encoding {
+            EncodingType::Gzip => Self::Gzip {
+                level: params.gzip_level,
+            },
+            EncodingType::Deflate => Self::Deflate {
+                level: params.deflate_level,
+            },
+            EncodingType::Brotli => Self::Brotli {
+                quality: params.brotli_quality,
+                lgwin: params.brotli_lgwin,
+            },
+        }
+    }
+
+    pub fn encoding_type(self) -> EncodingType {
+        match self {
+            Self::Gzip { .. } => EncodingType::Gzip,
+            Self::Deflate { .. } => EncodingType::Deflate,
+            Self::Brotli { .. } => EncodingType::Brotli,
+        }
+    }
+
+    pub fn cache_tag(self) -> String {
+        match self {
+            Self::Gzip { level } => format!("gzip-l{level}"),
+            Self::Deflate { level } => format!("deflate-l{level}"),
+            Self::Brotli { quality, lgwin } => format!("br-q{quality}-w{lgwin}"),
+        }
+    }
+}
+
+impl From<EncodingType> for EncodingSpec {
+    fn from(encoding: EncodingType) -> Self {
+        Self::from_type(encoding, &EncodingParams::default())
+    }
+}
+
+pub trait IntoCacheKey {
+    fn into_cache_key(self) -> CacheKey;
+}
+
+impl IntoCacheKey for CacheKey {
+    fn into_cache_key(self) -> CacheKey {
+        self
+    }
+}
+
+impl IntoCacheKey for (blake3::Hash, EncodingType) {
+    fn into_cache_key(self) -> CacheKey {
+        (self.0, EncodingSpec::from(self.1))
+    }
+}
+
 pub struct AppConfig {
     pub hosted_directory: (String, PathBuf),
     pub follow_symlinks: bool,
@@ -127,6 +209,7 @@ pub struct AppConfig {
     pub archives: bool,
     pub global_auth_data: Option<(String, Option<String>)>,
     pub path_auth_data: BTreeMap<String, Option<(String, Option<String>)>>,
+    pub temp_directory: PathBuf,
     pub writes_temp_dir: Option<(String, PathBuf)>,
     pub upload_limit: u64,
     pub encoded_temp_dir: Option<(String, PathBuf)>,
@@ -142,6 +225,8 @@ pub struct AppConfig {
     pub blocking_jobs: std::sync::Arc<tokio::sync::Semaphore>,
     pub encode_jobs: std::sync::Arc<tokio::sync::Semaphore>,
     pub archive_jobs: std::sync::Arc<tokio::sync::Semaphore>,
+    /// One permit per MiB (rounded up), held until the snapshot stream closes.
+    pub(crate) snapshot_mib: std::sync::Arc<tokio::sync::Semaphore>,
     pub read_snapshot_jobs: std::sync::Arc<tokio::sync::Semaphore>,
     pub mutation_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub metrics: std::sync::Arc<ServerMetrics>,
@@ -149,10 +234,11 @@ pub struct AppConfig {
     accepting_blocking_jobs: AtomicBool,
     stopped_read_snapshots: tokio::sync::Notify,
     pub(crate) in_flight_deletes: crate::util::write_conditions::InFlightDeletes,
+    pub encoding_params: EncodingParams,
     pub encoding_gates: [Mutex<()>; 64],
     pub cache_gen: RwLock<CacheT<Vec<u8>>>,
     pub cache_fs_files: RwLock<HashMap<String, blake3::Hash>>,
-    pub cache_fs: RwLock<CacheT<(PathBuf, bool, u64)>>,
+    pub cache_fs: RwLock<CacheT<(PathBuf, bool, u64, String)>>,
     pub cache_gen_size: AtomicU64,
     pub cache_fs_size: AtomicU64,
     pub encoded_filesystem_limit: u64,
@@ -232,6 +318,7 @@ impl AppConfig {
             archives: opts.archives,
             global_auth_data,
             path_auth_data,
+            temp_directory: opts.temp_directory.1.clone(),
             writes_temp_dir: AppConfig::temp_subdir(
                 &opts.temp_directory,
                 opts.allow_writes,
@@ -246,6 +333,7 @@ impl AppConfig {
             blocking_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             encode_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             archive_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            snapshot_mib: std::sync::Arc::new(tokio::sync::Semaphore::new(256)),
             read_snapshot_jobs: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             mutation_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             metrics: Default::default(),
@@ -253,6 +341,7 @@ impl AppConfig {
             accepting_blocking_jobs: AtomicBool::new(true),
             stopped_read_snapshots: tokio::sync::Notify::new(),
             in_flight_deletes: Default::default(),
+            encoding_params: EncodingParams::default(),
             encoding_gates: std::array::from_fn(|_| Mutex::new(())),
             cache_gen: Default::default(),
             cache_fs: Default::default(),
@@ -450,6 +539,15 @@ impl AppConfig {
         let _all_snapshots = self.read_snapshot_jobs.clone().acquire_many_owned(4).await;
     }
 
+    pub fn encoding_spec(&self, encoding: EncodingType) -> EncodingSpec {
+        EncodingSpec::from_type(encoding, &self.encoding_params)
+    }
+
+    pub fn cache_key(&self, hash: blake3::Hash, encoding: EncodingType) -> CacheKey {
+        (hash, self.encoding_spec(encoding))
+    }
+
+    #[cfg(test)]
     pub fn remember_hash(&self, key: String, hash: blake3::Hash) {
         let mut index = self.cache_fs_files.write().unwrap();
         if index.len() >= MAX_CACHE_ENTRIES && !index.contains_key(&key) {
@@ -459,12 +557,13 @@ impl AppConfig {
         index.insert(key, hash);
     }
 
-    pub fn cache_negative(&self, key: (blake3::Hash, EncodingType)) {
+    pub fn cache_negative(&self, key: impl IntoCacheKey) {
+        let key = key.into_cache_key();
         let mut cache = self.cache_fs.write().unwrap();
         if cache.len() >= MAX_CACHE_ENTRIES {
             let oldest_negative = cache
                 .iter()
-                .filter(|(_, ((_, present, _), _))| !present)
+                .filter(|(_, ((_, present, ..), _))| !present)
                 .min_by_key(|(_, (_, atime))| atime.load(AtomicOrdering::Relaxed))
                 .map(|(key, _)| *key);
             if let Some(key) = oldest_negative {
@@ -476,7 +575,7 @@ impl AppConfig {
         cache.insert(
             key,
             (
-                (PathBuf::new(), false, 0),
+                (PathBuf::new(), false, 0, String::new()),
                 AtomicU64::new(crate::util::precise_time_ns()),
             ),
         );
@@ -491,7 +590,7 @@ impl AppConfig {
             .unwrap_or(NEGATIVE_CACHE_TTL_NS)
             .min(NEGATIVE_CACHE_TTL_NS);
         let mut removed = std::collections::HashSet::new();
-        cache.retain(|(hash, _), ((_, present, _), atime)| {
+        cache.retain(|(hash, _), ((_, present, ..), atime)| {
             let retain = *present || now.saturating_sub(atime.load(AtomicOrdering::Relaxed)) <= ttl;
             if !retain {
                 removed.insert(*hash);
@@ -502,13 +601,26 @@ impl AppConfig {
     }
 
     /// Admit one completed cache file while holding the same lock as eviction.
-    pub fn cache_file(&self, key: (blake3::Hash, EncodingType), path: PathBuf, size: u64) -> bool {
+    #[cfg(test)]
+    pub fn cache_file(&self, key: impl IntoCacheKey, path: PathBuf, size: u64) -> bool {
+        self.cache_file_with_etag(key, path, size, String::new())
+    }
+
+    /// Admit one completed cache file and its strong output validator under the eviction lock.
+    pub fn cache_file_with_etag(
+        &self,
+        key: impl IntoCacheKey,
+        path: PathBuf,
+        size: u64,
+        etag: String,
+    ) -> bool {
+        let key = key.into_cache_key();
         if size > self.encoded_filesystem_limit {
             return false;
         }
         let mut indices = self.cache_fs_files.write().unwrap();
         let mut cache = self.cache_fs.write().unwrap();
-        if let Some(((old_path, true, _), _)) = cache.get(&key)
+        if let Some(((old_path, true, ..), _)) = cache.get(&key)
             && *old_path != path
             && let Err(error) = fs::remove_file(old_path)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -516,7 +628,7 @@ impl AppConfig {
             return false;
         }
         cache.remove(&key);
-        let mut used = cache.values().map(|((_, _, size), _)| size).sum::<u64>();
+        let mut used = cache.values().map(|((_, _, size, _), _)| size).sum::<u64>();
         while used > self.encoded_filesystem_limit - size || cache.len() >= MAX_CACHE_ENTRIES {
             let Some(key) = cache
                 .iter()
@@ -526,7 +638,7 @@ impl AppConfig {
                 return false;
             };
             let entry = cache.remove(&key).unwrap();
-            let ((old_path, present, old_size), _) = &entry;
+            let ((old_path, present, old_size, _), _) = &entry;
             if *present
                 && let Err(error) = fs::remove_file(old_path)
                 && error.kind() != std::io::ErrorKind::NotFound
@@ -541,7 +653,7 @@ impl AppConfig {
         cache.insert(
             key,
             (
-                (path, true, size),
+                (path, true, size, etag),
                 AtomicU64::new(crate::util::precise_time_ns()),
             ),
         );
@@ -550,7 +662,8 @@ impl AppConfig {
         true
     }
 
-    pub fn cache_generated(&self, key: (blake3::Hash, EncodingType), data: &[u8]) {
+    pub fn cache_generated(&self, key: impl IntoCacheKey, data: &[u8]) {
+        let key = key.into_cache_key();
         let size = data.len() as u64;
         if size > self.encoded_generated_limit {
             return;
@@ -588,6 +701,21 @@ impl AppConfig {
             && fs::create_dir_all(temp_dir).is_ok()
         {
             log_msg(self.log, &format!("Created temp dir {}", temp_name));
+        }
+    }
+
+    /// Directory used for short-lived anonymous/delete-on-close body snapshots.
+    /// Reuses the instance's configured `temp_directory` whenever it already exists
+    /// (such as under `InstanceTemp` or active temp subdirs), falling back to
+    /// `HPIP_TEST_ROOT` / `std::env::temp_dir()` so read-only hosted directories are
+    /// never polluted when `-t` points inside a test fixture without `InstanceTemp`.
+    pub fn snapshot_temp_base_dir(&self) -> PathBuf {
+        if self.temp_directory.is_dir() {
+            self.temp_directory.clone()
+        } else {
+            std::env::var_os("HPIP_TEST_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
         }
     }
 
@@ -647,7 +775,7 @@ impl AppConfig {
                     },
                     None => break,
                 };
-                let ((_, _, sz), _) = cache.remove(&key).unwrap();
+                let ((_, _, sz, _), _) = cache.remove(&key).unwrap();
                 freed_fs += sz;
                 removed_file_hashes.insert(key.0);
             }
@@ -701,7 +829,7 @@ impl AppConfig {
                         .cache_fs
                         .write()
                         .expect("Filesystem cache write lock poisoned");
-                    cache.retain(|(hash, _), ((path, _, sz), atime)| {
+                    cache.retain(|(hash, _), ((path, _, sz, _), atime)| {
                         let atime = atime.load(AtomicOrdering::Relaxed);
                         if atime > start || (start - atime) / 1_000_000_000 <= limit {
                             return true;

@@ -2,6 +2,7 @@ use std::fs::{File, Metadata};
 use std::io;
 #[cfg(test)]
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
@@ -10,9 +11,10 @@ use windows_sys::Win32::Foundation::{
     ERROR_NOT_SUPPORTED, FILETIME,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
-    FileIdInfo, GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    SetFileTime,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO,
+    FILE_FLAG_DELETE_ON_CLOSE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FileBasicInfo, FileIdInfo, GetFileAttributesW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, SetFileTime,
 };
 
 /// Get windows-style attributes for the specified file
@@ -23,74 +25,211 @@ pub fn win32_file_attributes(_: &Metadata, path: &Path) -> u32 {
     unsafe { GetFileAttributesW(buf.as_ptr()) }
 }
 
-/// Query identity and version metadata from the opened object, never its path.
-/// Creation and modification times alone can be restored by WebDAV clients.
-pub fn file_etag(_: &Metadata, file: &impl AsRawHandle) -> io::Result<String> {
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // The borrowed file keeps this handle alive for the complete query.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut identity = FILE_ID_INFO::default();
-    // ReFS requires the full 128-bit ID; the basic 64-bit index is not unique.
-    let identity = if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle() as _,
-            FileIdInfo,
-            (&mut identity as *mut FILE_ID_INFO).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    } != 0
-    {
-        Ok(identity)
-    } else {
-        Err(io::Error::last_os_error())
-    };
-    etag_with_identity(&info, identity)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsFileIdentity {
+    Basic { volume: u32, index: u64 },
+    Full { volume: u64, file_id: u128 },
 }
 
+/// Point-in-time identity and MFT change stamp queried from an open file handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandleStamp {
+    pub identity: WindowsFileIdentity,
+    pub len: u64,
+    pub creation_time: u64,
+    pub last_write_time: u64,
+    pub change_time: Option<i64>,
+}
+
+impl HandleStamp {
+    pub fn from_raw_file(file: &impl AsRawHandle) -> io::Result<Self> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The borrowed file keeps this handle alive for the complete query.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut identity = FILE_ID_INFO::default();
+        // ReFS requires the full 128-bit ID; the basic 64-bit index is not unique.
+        let identity = if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle() as _,
+                FileIdInfo,
+                (&mut identity as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        } != 0
+        {
+            Ok(identity)
+        } else {
+            Err(io::Error::last_os_error())
+        };
+        let resolved_identity = resolve_windows_identity(&info, identity)?;
+
+        let mut basic = FILE_BASIC_INFO::default();
+        let change_time = if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle() as _,
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } != 0
+        {
+            Some(basic.ChangeTime)
+        } else {
+            let error = io::Error::last_os_error();
+            if is_legacy_unsupported_query(&error) {
+                None
+            } else {
+                return Err(error);
+            }
+        };
+
+        let combine = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+        Ok(Self {
+            identity: resolved_identity,
+            len: combine(info.nFileSizeHigh, info.nFileSizeLow),
+            creation_time: combine(
+                info.ftCreationTime.dwHighDateTime,
+                info.ftCreationTime.dwLowDateTime,
+            ),
+            last_write_time: combine(
+                info.ftLastWriteTime.dwHighDateTime,
+                info.ftLastWriteTime.dwLowDateTime,
+            ),
+            change_time,
+        })
+    }
+
+    pub fn from_open_file(file: &File) -> io::Result<Self> {
+        Self::from_raw_file(file)
+    }
+
+    pub async fn from_tokio_file(file: &tokio::fs::File) -> io::Result<Self> {
+        Self::from_raw_file(file)
+    }
+
+    /// Capture a handle stamp via a short-lived attribute-only handle (closed immediately)
+    /// so large `PROPFIND Depth: 1` walks do not hold hundreds of open handles simultaneously.
+    pub fn capture_for_deferred_open(path: &Path, _metadata: &Metadata) -> Option<Self> {
+        let attr_file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(path)
+            .ok()?;
+        Self::from_raw_file(&attr_file).ok()
+    }
+
+    pub fn same_file_identity(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+
+    /// Compare identity, size, creation time, and modification time while ignoring
+    /// MFT `ChangeTime` updates caused by link/attribute operations on an open handle.
+    pub fn same_data_metadata(&self, other: &Self) -> bool {
+        self.same_file_identity(other)
+            && self.len == other.len
+            && self.creation_time == other.creation_time
+            && self.last_write_time == other.last_write_time
+    }
+
+    /// Returns true when `ChangeTime` is unavailable or recent enough that a subsequent
+    /// write and timestamp restore could share the same filesystem clock tick.
+    pub fn is_within_coarse_window(&self) -> bool {
+        let Some(change_time) = self.change_time else {
+            return true;
+        };
+        if change_time <= 0 {
+            return true;
+        }
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return true;
+        };
+        // Win32 FILETIME epoch (1601-01-01) is 11644473600 seconds before UNIX_EPOCH, in 100ns
+        // units.
+        let now_ticks = (now.as_nanos() / 100).saturating_add(116_444_736_000_000_000);
+        let stamp_ticks = change_time as u128;
+        now_ticks <= stamp_ticks.saturating_add(1_000_000)
+    }
+}
+
+/// Create a short-lived read/write temporary file inside `base_dir` backed by
+/// `FILE_ATTRIBUTE_TEMPORARY` (RAM cache preference) and `FILE_FLAG_DELETE_ON_CLOSE`
+/// (automatic kernel deletion when the handle closes).
+pub fn open_anonymous_temp_file(base_dir: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(base_dir)?;
+    for _ in 0..4 {
+        let mut rnd = [0_u8; 16];
+        getrandom::fill(&mut rnd)
+            .map_err(|err| io::Error::other(format!("getrandom failed: {err}")))?;
+        let candidate = base_dir.join(format!(".hpip-snap-{:032x}.tmp", u128::from_le_bytes(rnd)));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .attributes(FILE_ATTRIBUTE_TEMPORARY)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok(file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique snapshot temporary file",
+    ))
+}
+
+fn is_legacy_unsupported_query(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(
+            ERROR_INVALID_FUNCTION
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_PARAMETER
+                | ERROR_CALL_NOT_IMPLEMENTED
+        )
+    )
+}
+
+fn resolve_windows_identity(
+    info: &BY_HANDLE_FILE_INFORMATION,
+    identity: io::Result<FILE_ID_INFO>,
+) -> io::Result<WindowsFileIdentity> {
+    let combine = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    let basic_identity = || WindowsFileIdentity::Basic {
+        volume: info.dwVolumeSerialNumber,
+        index: combine(info.nFileIndexHigh, info.nFileIndexLow),
+    };
+    match identity {
+        // MS-FSCC specifies zero for file systems without 128-bit IDs.
+        Ok(identity) if identity.FileId.Identifier == [0; 16] => Ok(basic_identity()),
+        Ok(identity) if identity.FileId.Identifier == [0xff; 16] => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file identity is unavailable",
+        )),
+        Ok(identity) => Ok(WindowsFileIdentity::Full {
+            volume: identity.VolumeSerialNumber,
+            file_id: u128::from_le_bytes(identity.FileId.Identifier),
+        }),
+        // With a fixed valid class and buffer, legacy implementations can reject
+        // FileIdInfo as an invalid parameter. Other query errors remain errors.
+        Err(error) if is_legacy_unsupported_query(&error) => Ok(basic_identity()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
 fn etag_with_identity(
     info: &BY_HANDLE_FILE_INFORMATION,
     identity: io::Result<FILE_ID_INFO>,
 ) -> io::Result<String> {
     let combine = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
-    let basic_identity = || {
-        format!(
-            "{:x}-{:x}",
-            info.dwVolumeSerialNumber,
-            combine(info.nFileIndexHigh, info.nFileIndexLow)
-        )
-    };
-    let identity = match identity {
-        // MS-FSCC specifies zero for file systems without 128-bit IDs.
-        Ok(identity) if identity.FileId.Identifier == [0; 16] => basic_identity(),
-        Ok(identity) if identity.FileId.Identifier == [0xff; 16] => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "file identity is unavailable",
-            ));
-        }
-        Ok(identity) => format!(
-            "{:x}-{:032x}",
-            identity.VolumeSerialNumber,
-            u128::from_le_bytes(identity.FileId.Identifier)
-        ),
-        // With a fixed valid class and buffer, legacy implementations can reject
-        // FileIdInfo as an invalid parameter. Other query errors remain errors.
-        Err(error)
-            if matches!(
-                error.raw_os_error().map(|code| code as u32),
-                Some(
-                    ERROR_INVALID_FUNCTION
-                        | ERROR_NOT_SUPPORTED
-                        | ERROR_INVALID_PARAMETER
-                        | ERROR_CALL_NOT_IMPLEMENTED
-                )
-            ) =>
-        {
-            basic_identity()
-        }
-        Err(error) => return Err(error),
+    let identity = match resolve_windows_identity(info, identity)? {
+        WindowsFileIdentity::Basic { volume, index } => format!("{volume:x}-{index:x}"),
+        WindowsFileIdentity::Full { volume, file_id } => format!("{volume:x}-{file_id:032x}"),
     };
     Ok(format!(
         "{}-{:x}-{}-{}",
@@ -105,19 +244,6 @@ fn etag_with_identity(
             info.ftLastWriteTime.dwLowDateTime
         ),
     ))
-}
-
-/// Open only for attributes, including directories, and keep metadata and tag on
-/// that same object. This never requires permission to read the file contents.
-pub fn path_metadata_and_etag(path: &Path) -> io::Result<(Metadata, String)> {
-    use std::os::windows::fs::OpenOptionsExt;
-    let file = File::options()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    let etag = file_etag(&metadata, &file)?;
-    Ok((metadata, etag))
 }
 
 /// Check if file is marked executable
@@ -384,7 +510,10 @@ mod tests {
             .send(&service)
             .await;
         assert_eq!(updated.status_code, Some(StatusCode::NO_CONTENT));
-        let current_tag = format!("\"{}\"", path_metadata_and_etag(&path).unwrap().1);
+        let current_tag = format!(
+            "\"{}\"",
+            crate::util::path_metadata_and_etag(&path).unwrap().1
+        );
         let response = patch()
             .add_header("If-Match", &current_tag, true)
             .send(&service)

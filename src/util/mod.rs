@@ -1,3 +1,4 @@
+pub mod content_version;
 pub mod display;
 pub(crate) mod entity_tag;
 pub mod file;
@@ -11,6 +12,7 @@ pub mod time;
 pub mod webdav;
 pub mod write_conditions;
 
+pub use content_version::*;
 pub use display::*;
 pub use file::*;
 pub use html::*;

@@ -1,4 +1,3 @@
-use std::fs::Metadata;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use salvo::prelude::*;
 use time::OffsetDateTime;
 
+use super::content_version::PathValidatorSnapshot;
 use super::entity_tag::{EntityTagList, request_tag_field};
 use super::http_date::request_date;
 
@@ -762,10 +762,17 @@ impl WriteConditions {
         Ok(conditions)
     }
 
+    #[cfg(test)]
     pub(crate) fn allows(&self, current: Option<&str>) -> bool {
-        let current = current.map(|tag| format!("\"{tag}\""));
-        let matches = |value: &str, weak: bool| {
-            EntityTagList::parse(value).is_some_and(|tags| tags.matches(current.as_deref(), weak))
+        self.allows_resource(current.is_some(), current)
+    }
+
+    pub(crate) fn allows_resource(&self, exists: bool, current_etag: Option<&str>) -> bool {
+        let current = current_etag.map(|tag| format!("\"{tag}\""));
+        let matches = |value: &str, weak: bool| match EntityTagList::parse(value) {
+            Some(EntityTagList::Any) => exists,
+            Some(tags) => tags.matches(current.as_deref(), weak),
+            None => false,
         };
         self.if_match
             .as_deref()
@@ -776,22 +783,42 @@ impl WriteConditions {
                 .is_none_or(|value| !matches(value, true))
     }
 
-    pub(crate) fn allows_snapshot(&self, current: Option<&(Metadata, String)>) -> io::Result<bool> {
-        if !self.allows(current.map(|(_, etag)| etag.as_str())) {
+    pub(crate) fn allows_snapshot(
+        &self,
+        current: Option<&PathValidatorSnapshot>,
+    ) -> io::Result<bool> {
+        if !self.allows_resource(
+            current.is_some(),
+            current.and_then(|snapshot| snapshot.etag.as_deref()),
+        ) {
             return Ok(false);
         }
         // If-Match takes precedence over If-Unmodified-Since.
         if self.if_match.is_none()
-            && let (Some(date), Some((metadata, _))) = (&self.if_unmodified_since, current)
+            && let (Some(date), Some(snapshot)) = (&self.if_unmodified_since, current)
         {
-            let modified = OffsetDateTime::from(metadata.modified()?);
+            let modified = OffsetDateTime::from(snapshot.metadata.modified()?);
             return Ok(modified.unix_timestamp() <= date.unix_timestamp());
         }
         Ok(true)
     }
 
+    /// Returns true only when evaluating these conditions requires a specific
+    /// entity-tag comparison rather than existence (`*`) or modification timestamp.
+    pub(crate) fn needs_entity_tag(&self) -> bool {
+        [&self.if_match, &self.if_none_match]
+            .into_iter()
+            .flatten()
+            .any(|value| {
+                matches!(
+                    EntityTagList::parse(value),
+                    Some(EntityTagList::Tags(tags)) if !tags.is_empty()
+                )
+            })
+    }
+
     pub(crate) fn allows_path(&self, path: &Path) -> io::Result<bool> {
-        let snapshot = match super::path_metadata_and_etag(path) {
+        let snapshot = match super::path_metadata_for_conditions(path, self.needs_entity_tag()) {
             Ok(snapshot) => Some(snapshot),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),

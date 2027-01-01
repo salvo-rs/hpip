@@ -145,9 +145,10 @@ impl EncodedFinalizeOps for ScopedFaultOps {
     fn admit_cache(
         &self,
         config: &AppConfig,
-        cache_key: (blake3::Hash, EncodingType),
+        cache_key: crate::config::CacheKey,
         path: PathBuf,
         length: u64,
+        etag: String,
     ) -> bool {
         if self.mode == FailureMode::CacheAdmit {
             let mut obs = self.observation.lock().unwrap();
@@ -160,7 +161,7 @@ impl EncodedFinalizeOps for ScopedFaultOps {
             obs.opened_handle_len_at_fault = Some(length);
             return false;
         }
-        config.cache_file(cache_key, path, length)
+        config.cache_file_with_etag(cache_key, path, length, etag)
     }
 }
 
@@ -349,13 +350,9 @@ async fn cache_rejection_unlinks_final_file_without_disturbing_open_encoded_stre
 
     assert_eq!(encoded_dir_entries(&config), cached_entries_before);
     assert_eq!(config.cache_fs.read().unwrap().len(), 1);
-    assert!(
-        !config
-            .cache_fs
-            .read()
-            .unwrap()
-            .contains_key(&(blake3::hash(rejected_body.as_bytes()), EncodingType::Gzip))
-    );
+    assert!(!config.cache_fs.read().unwrap().contains_key(
+        &config.cache_key(blake3::hash(rejected_body.as_bytes()), EncodingType::Gzip)
+    ));
     assert_eq!(
         config.cache_fs_size.load(AtomicOrdering::Relaxed),
         active_cached_size
@@ -378,7 +375,7 @@ async fn cache_rejection_unlinks_final_file_without_disturbing_open_encoded_stre
     // to evict to free budget.
     let pinned_dir = dir2.path().join("pinned-entry");
     std::fs::create_dir(&pinned_dir).unwrap();
-    let pinned_key = (blake3::hash(b"pinned"), EncodingType::Gzip);
+    let pinned_key = config2.cache_key(blake3::hash(b"pinned"), EncodingType::Gzip);
     assert!(config2.cache_file(pinned_key, pinned_dir, 512));
     config2.cache_fs.read().unwrap()[&pinned_key]
         .1
@@ -412,13 +409,9 @@ async fn cache_rejection_unlinks_final_file_without_disturbing_open_encoded_stre
     // Zero orphan files in `encoded_temp_dir` and zero dangling `cache_fs` entry for rejected.txt.
     assert_eq!(encoded_dir_entries(&config2), active_entries2);
     assert_eq!(config2.cache_fs.read().unwrap().len(), 2);
-    assert!(
-        !config2
-            .cache_fs
-            .read()
-            .unwrap()
-            .contains_key(&(blake3::hash(rejected_body.as_bytes()), EncodingType::Gzip))
-    );
+    assert!(!config2.cache_fs.read().unwrap().contains_key(
+        &config2.cache_key(blake3::hash(rejected_body.as_bytes()), EncodingType::Gzip)
+    ));
     assert_eq!(
         config2.cache_fs_size.load(AtomicOrdering::Relaxed),
         512 + active_cached_size
@@ -444,23 +437,26 @@ fn finalize_passes_opened_handle_metadata_length_to_cache_admission() {
     let final_path = temp_dir.join("sample.txt.gz");
     std::fs::write(&partial, [0x1f, 0x8b, 0x08, 0x00]).unwrap();
 
-    let key = (blake3::hash(b"sample"), EncodingType::Gzip);
+    let key = config.cache_key(blake3::hash(b"sample"), EncodingType::Gzip);
     let encoded = finalize_encoded_file_with(
         &config,
         key,
         PendingEncoding::new(partial.clone()),
         final_path.clone(),
+        "v1-gzip-sample".to_owned(),
         &OverriddenMetadataOps,
     )
     .unwrap();
 
     assert_eq!(encoded.length, 777);
+    assert_eq!(encoded.etag, "v1-gzip-sample");
     assert!(!partial.exists());
     assert!(final_path.exists());
     assert_eq!(config.cache_fs_size.load(AtomicOrdering::Relaxed), 777);
     let cache = config.cache_fs.read().unwrap();
-    let ((cached_path, present, cached_size), _) = &cache[&key];
+    let ((cached_path, present, cached_size, cached_etag), _) = &cache[&key];
     assert_eq!(cached_path, &final_path);
     assert!(*present);
     assert_eq!(*cached_size, 777);
+    assert_eq!(cached_etag, "v1-gzip-sample");
 }

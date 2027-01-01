@@ -1,8 +1,35 @@
 use std::ffi::OsStr;
-use std::fs::{File, FileType, Metadata};
-use std::io::Read;
+use std::fs::{File, FileType, Metadata, OpenOptions};
+use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::str;
+
+/// Open a path for reading without stalling on a writerless Unix FIFO, clearing
+/// `O_NONBLOCK` once opened so regular file reads remain blocking.
+pub fn open_read_nonblocking(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let source = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // The owned descriptor is valid for both fcntl calls. No other
+        // descriptor or thread can change its flags during construction.
+        let flags = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(source.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) }
+                < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(source)
+}
 
 /// Check if a path refers to a file (including Unix devices and Windows symlinks).
 pub fn is_actually_file<P: AsRef<Path>>(tp: &FileType, p: P) -> bool {
@@ -25,7 +52,7 @@ pub fn file_binary<P: AsRef<Path>>(path: P) -> bool {
 
 pub fn file_binary_with_metadata(path: &Path, metadata: &Metadata) -> bool {
     // Do not open special files just to sniff their content: opening a FIFO can block.
-    if is_device(&metadata.file_type()) {
+    if !metadata.is_file() || is_device(&metadata.file_type()) {
         return true;
     }
     if metadata.len() == 0 {
@@ -34,6 +61,27 @@ pub fn file_binary_with_metadata(path: &Path, metadata: &Metadata) -> bool {
     let Ok(mut file) = File::open(path) else {
         return true;
     };
+    read_sample_is_binary(&mut file).unwrap_or(true)
+}
+
+/// Classify whether an already-opened file handle is binary without reopening its path,
+/// leaving regular files rewound to byte 0 and never reading or seeking special files.
+pub fn file_binary_open_file(file: &mut File, metadata: &Metadata) -> io::Result<bool> {
+    if !metadata.is_file() || is_device(&metadata.file_type()) {
+        return Ok(true);
+    }
+    if metadata.len() == 0 {
+        return Ok(false);
+    }
+    file.rewind()?;
+    let result = read_sample_is_binary(file);
+    let rewind_result = file.rewind();
+    let is_binary = result?;
+    rewind_result?;
+    Ok(is_binary)
+}
+
+fn read_sample_is_binary(file: &mut File) -> io::Result<bool> {
     const SAMPLE: usize = 2048;
     let mut buffer = [0_u8; SAMPLE + 3];
     let mut length = 0;
@@ -41,15 +89,15 @@ pub fn file_binary_with_metadata(path: &Path, metadata: &Metadata) -> bool {
         match file.read(&mut buffer[length..SAMPLE]) {
             Ok(0) => break,
             Ok(read) => length += read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return true,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
     if buffer[..length].contains(&0) {
-        return true;
+        return Ok(true);
     }
     match str::from_utf8(&buffer[..length]) {
-        Ok(_) => false,
+        Ok(_) => Ok(false),
         Err(error) if error.error_len().is_none() && length == SAMPLE => {
             // The sample may end inside one UTF-8 scalar. Read only its missing
             // continuation bytes, never the rest of an arbitrarily large file.
@@ -58,15 +106,16 @@ pub fn file_binary_with_metadata(path: &Path, metadata: &Metadata) -> bool {
                 0xc2..=0xdf => 2,
                 0xe0..=0xef => 3,
                 0xf0..=0xf4 => 4,
-                _ => return true,
+                _ => return Ok(true),
             };
             let end = start + width;
-            if file.read_exact(&mut buffer[length..end]).is_err() {
-                return true;
+            match file.read_exact(&mut buffer[length..end]) {
+                Ok(()) => Ok(str::from_utf8(&buffer[..end]).is_err()),
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(true),
+                Err(err) => Err(err),
             }
-            str::from_utf8(&buffer[..end]).is_err()
         }
-        Err(_) => true,
+        Err(_) => Ok(true),
     }
 }
 
@@ -115,27 +164,33 @@ pub fn file_icon_suffix_with_metadata(
     }
 }
 
+/// Return the configured override or extension-inferred MIME type without touching disk,
+/// or `None` when content sniffing is required.
+pub fn guess_mime_type_from_extension(
+    req_p: &Path,
+    overrides: &std::collections::BTreeMap<std::ffi::OsString, String>,
+) -> Option<String> {
+    let ext = req_p.extension().unwrap_or(OsStr::new(""));
+    if let Some(override_mime) = overrides.get(ext) {
+        return Some(override_mime.clone());
+    }
+    mime_infer::from_last_extension(req_p)
+        .first_raw()
+        .map(str::to_owned)
+}
+
 /// Guess MIME type for a file, with override support.
 pub fn guess_mime_type(
     req_p: &Path,
     overrides: &std::collections::BTreeMap<std::ffi::OsString, String>,
 ) -> String {
-    let ext = req_p.extension().unwrap_or(OsStr::new(""));
-
-    if let Some(override_mime) = overrides.get(ext) {
-        return override_mime.clone();
-    }
-
-    mime_infer::from_last_extension(req_p)
-        .first_raw()
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if file_binary(req_p) {
-                "application/octet-stream".to_string()
-            } else {
-                "text/plain".to_string()
-            }
-        })
+    guess_mime_type_from_extension(req_p, overrides).unwrap_or_else(|| {
+        if file_binary(req_p) {
+            "application/octet-stream".to_string()
+        } else {
+            "text/plain".to_string()
+        }
+    })
 }
 
 /// Like `guess_mime_type`, reusing already-queried file metadata when sniffing is needed.
@@ -144,22 +199,32 @@ pub fn guess_mime_type_with_metadata(
     metadata: &Metadata,
     overrides: &std::collections::BTreeMap<std::ffi::OsString, String>,
 ) -> String {
-    let ext = req_p.extension().unwrap_or(OsStr::new(""));
+    guess_mime_type_from_extension(req_p, overrides).unwrap_or_else(|| {
+        if file_binary_with_metadata(req_p, metadata) {
+            "application/octet-stream".to_string()
+        } else {
+            "text/plain".to_string()
+        }
+    })
+}
 
-    if let Some(override_mime) = overrides.get(ext) {
-        return override_mime.clone();
+/// Like `guess_mime_type_with_metadata`, sampling directly from an already-opened
+/// file handle when the extension is unknown and rewinding regular files to byte 0.
+pub fn guess_mime_type_open_file(
+    req_p: &Path,
+    file: &mut File,
+    metadata: &Metadata,
+    overrides: &std::collections::BTreeMap<std::ffi::OsString, String>,
+) -> io::Result<String> {
+    if let Some(known) = guess_mime_type_from_extension(req_p, overrides) {
+        return Ok(known);
     }
 
-    mime_infer::from_last_extension(req_p)
-        .first_raw()
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if file_binary_with_metadata(req_p, metadata) {
-                "application/octet-stream".to_string()
-            } else {
-                "text/plain".to_string()
-            }
-        })
+    Ok(if file_binary_open_file(file, metadata)? {
+        "application/octet-stream".to_string()
+    } else {
+        "text/plain".to_string()
+    })
 }
 
 /// Returns true when a served media type can execute active content in browsers.

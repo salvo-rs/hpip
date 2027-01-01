@@ -528,16 +528,17 @@ async fn write_prepared_file(
                 break destination;
             }
         };
-        let metadata = match path_metadata_and_etag(&destination) {
-            Ok(snapshot) => Some(snapshot),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(UploadError::Io(error)),
-        };
-        if !conditions.allows_snapshot(metadata.as_ref())? {
+        let snapshot =
+            match path_metadata_for_conditions(&destination, conditions.needs_entity_tag()) {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(UploadError::Io(error)),
+            };
+        if !conditions.allows_snapshot(snapshot.as_ref())? {
             return Err(UploadError::PreconditionFailed);
         }
-        if let Some((metadata, _)) = metadata.as_ref() {
-            file.set_permissions(metadata.permissions())?;
+        if let Some(snapshot) = snapshot.as_ref() {
+            file.set_permissions(snapshot.metadata.permissions())?;
         }
         drop(file);
         pending
@@ -549,7 +550,7 @@ async fn write_prepared_file(
                     UploadError::Io(error)
                 }
             })?;
-        Ok((metadata.is_some(), length))
+        Ok((snapshot.is_some(), length))
     })
     .await
 }
