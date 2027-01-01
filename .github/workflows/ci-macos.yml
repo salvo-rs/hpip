@@ -36,7 +36,11 @@ on:
 jobs:
   test:
     name: Rust 1.100 checks - ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ matrix.os == 'macos-15' &&
+          github.ref == 'refs/heads/main' &&
+          github.event_name == 'push' &&
+          vars.MACOS_ARM64_RUNNER || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
