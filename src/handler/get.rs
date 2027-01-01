@@ -1435,7 +1435,7 @@ fn handle_dir_listing(
             .join("/")
     );
     let is_root = normalized == "/";
-    let mut relpath_escaped = escape_specials(&normalized);
+    let mut relpath_escaped = escape_listing_href(&normalized);
     if relpath_escaped.as_bytes().last() != Some(&b'/') {
         relpath_escaped.to_mut().push('/');
     }
@@ -1581,6 +1581,44 @@ fn handle_dir_listing(
     }
 }
 
+fn escape_listing_href(s: &str) -> std::borrow::Cow<'_, str> {
+    let needs_escape = |b: u8| {
+        matches!(
+            b,
+            b'%' | b'#' | b'?' | b'[' | b']' | b'"' | b'<' | b'>' | 0x00..=0x1f | 0x7f
+        )
+    };
+    let replacements = s.bytes().filter(|&b| needs_escape(b)).count();
+    if replacements == 0 {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + replacements * 2);
+    for ch in s.chars() {
+        if ch.is_ascii() && needs_escape(ch as u8) {
+            let _ = write!(out, "%{:02X}", ch as u8);
+        } else {
+            out.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn escape_listing_row_id(fname: &str) -> String {
+    let mut out = String::with_capacity(fname.len());
+    for ch in fname.chars() {
+        match ch {
+            '"' => out.push('_'),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn parent_directory_href(relpath_escaped: &str) -> &str {
     let trimmed = relpath_escaped.trim_end_matches('/');
     match trimmed.rfind('/') {
@@ -1687,14 +1725,15 @@ fn directory_listing_rows(
             String::new()
         };
 
-        let escaped_fname = encode_tail_if_trimmed(escape_specials(&fname));
+        let escaped_fname = encode_tail_if_trimmed(escape_listing_href(&fname));
+        let escaped_row_id = escape_listing_row_id(&fname);
 
         writeln!(
             &mut out,
             "<tr id=\"{}\"><td><a href=\"{}{}\" tabindex=\"-1\" class=\"{}{}_icon\"></a></td> <td><a \
              href=\"{}{}\">{}{}</a></td> <td><a href=\"{}{}\" tabindex=\"-1\"><time ms={}>{}</time></a></td> \
              <td><a href=\"{}{}\" tabindex=\"-1\">{}</a></td> {}</tr>",
-            NoDoubleQuotes(&fname),
+            escaped_row_id,
             relpath_escaped,
             escaped_fname,
             if is_file { "file" } else { "dir" },
@@ -1741,6 +1780,30 @@ mod listing_budget_tests {
         assert_eq!(parent_directory_href("/a/b/"), "/a/");
         assert_eq!(parent_directory_href("/a/b/c/"), "/a/b/");
         assert_eq!(parent_directory_href("/a%2520b/child/"), "/a%2520b/");
+
+        let relpath = escape_listing_href("/<img src=x onerror=\"alert(1)\">/\x07");
+        assert_eq!(relpath, "/%3Cimg src=x onerror=%22alert(1)%22%3E/%07");
+        assert!(!relpath.contains('<') && !relpath.contains('>'));
+
+        let dir = TestDir::new();
+        let cfg = config(dir.path(), &[]);
+        let entries = vec![ListingEntry {
+            is_file: true,
+            name: "<img src=x onerror=\"alert(1)\">&'file.txt".to_string(),
+            len: 2,
+            modified: ::time::OffsetDateTime::UNIX_EPOCH,
+            icon: "_text",
+        }];
+        let rendered_rows = String::from_utf8(
+            directory_listing_rows(&cfg, entries, &format!("{relpath}/"), false, 8192).unwrap(),
+        )
+        .unwrap();
+        assert!(!rendered_rows.contains("<img"), "{rendered_rows}");
+        assert!(
+            rendered_rows
+                .contains("id=\"&lt;img src=x onerror=_alert(1)_&gt;&amp;&#x27;file.txt\"")
+        );
+        assert!(rendered_rows.contains("%3Cimg src=x onerror=%22alert(1)%22%3E&'file.txt"));
     }
 
     #[test]

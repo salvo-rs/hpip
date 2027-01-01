@@ -109,6 +109,7 @@ async fn directory_listing_escapes_angle_brackets_and_quotes_on_unix_filesystems
     let xss_dir = fixture.path().join("<img src=x onerror=\"alert(1)\">");
     std::fs::create_dir(&xss_dir).unwrap();
     std::fs::write(xss_dir.join("note.txt"), b"ok").unwrap();
+    std::fs::write(xss_dir.join("<img src=y onerror=\"alert(2)\">.txt"), b"ok").unwrap();
 
     let service = Service::new(hpip::build_router(build_config(fixture.path(), &["-e"])));
     let mut resp = TestClient::get("http://localhost/%3Cimg%20src=x%20onerror=%22alert(1)%22%3E/")
@@ -116,13 +117,14 @@ async fn directory_listing_escapes_angle_brackets_and_quotes_on_unix_filesystems
         .await;
     assert_eq!(resp.status_code, Some(StatusCode::OK));
     let html = resp.take_string().await.unwrap();
-    assert!(!html.contains("<img src=x"));
+    assert!(!html.contains("<img"), "{html}");
     assert!(html.contains(
         "<meta name=\"description\" content=\"Directory listing of &lt;img src=x onerror=&quot;alert(1)&quot;&gt;/\">"
     ));
     assert!(html.contains(
         "<title>Directory listing — &lt;img src=x onerror=&quot;alert(1)&quot;&gt;/</title>"
     ));
+    assert!(html.contains("href=\"/%3Cimg src=x onerror=%22alert(1)%22%3E/note.txt\""));
 }
 
 #[tokio::test]
