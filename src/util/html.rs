@@ -1,6 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
-use std::{fmt, mem};
+use std::fmt;
 
 pub trait HtmlResponseElement {
     fn commit(self, data: &mut Vec<u8>);
@@ -20,9 +20,8 @@ impl HtmlResponseElement for String {
 
 impl<'s> HtmlResponseElement for fmt::Arguments<'s> {
     fn commit(self, data: &mut Vec<u8>) {
-        let mut orig = unsafe { String::from_utf8_unchecked(std::mem::take(data)) };
-        let _ = fmt::write(&mut orig, self);
-        let _ = mem::replace(data, orig.into_bytes());
+        use std::io::Write as _;
+        let _ = data.write_fmt(self);
     }
 }
 
@@ -64,6 +63,8 @@ include!(concat!(env!("OUT_DIR"), "/directory_listing.html.rs"));
 
 #[cfg(test)]
 mod error_text_tests {
+    use super::HtmlResponseElement;
+
     #[test]
     fn dynamic_error_fields_are_text_even_in_attributes() {
         let html = super::error_html_text("Error \"<&", "<img data-review='marker'>", "a&b");
@@ -71,5 +72,34 @@ mod error_text_tests {
         assert!(html.contains("Error &quot;&lt;&amp;"));
         assert!(html.contains("&lt;img data-review=&#39;marker&#39;&gt;"));
         assert!(html.contains("a&amp;b"));
+    }
+
+    #[test]
+    fn arguments_commit_and_html_templates_handle_non_utf8_bytes_safely() {
+        let mut raw = vec![0xff, 0xfe];
+        format_args!("value={}", 42).commit(&mut raw);
+        assert_eq!(raw, b"\xff\xfevalue=42");
+
+        let err_page = super::error_html(
+            "400 Bad Request",
+            |out: &mut Vec<u8>| out.extend_from_slice(b"bad-\xff-byte"),
+            format_args!("detail={}", 7),
+        );
+        assert!(err_page.contains("bad-\u{fffd}-byte"));
+        assert!(err_page.contains("detail=7"));
+
+        let listing_page = super::directory_listing_html(
+            "/",
+            "",
+            "",
+            "",
+            |_: &mut Vec<u8>| {},
+            |out: &mut Vec<u8>| out.extend_from_slice(b"<tr><td>\x80</td></tr>"),
+            "",
+            "",
+            "",
+            "",
+        );
+        assert!(listing_page.contains("<tr><td>\u{fffd}</td></tr>"));
     }
 }

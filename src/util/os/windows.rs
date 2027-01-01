@@ -21,6 +21,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 pub fn win32_file_attributes(_: &Metadata, path: &Path) -> u32 {
     use std::os::windows::ffi::OsStrExt;
     let mut buf: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if buf.contains(&0) {
+        return 0;
+    }
     buf.push(0);
     unsafe { GetFileAttributesW(buf.as_ptr()) }
 }
@@ -535,5 +538,23 @@ mod tests {
         );
         assert!(set_mtime(&directory.path().join("missing"), 1).is_err());
         assert!(set_mtime(&path, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn win32_file_attributes_rejects_interior_nul_without_querying_prefix() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let directory = TestDir::new();
+        let real_path = directory.path().join("prefix.txt");
+        std::fs::write(&real_path, b"fixture").unwrap();
+        let metadata = std::fs::metadata(&real_path).unwrap();
+        assert_ne!(win32_file_attributes(&metadata, &real_path), 0);
+
+        let mut wide: Vec<u16> = real_path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        wide.extend("ignored_suffix".encode_utf16());
+        let nul_path = std::path::PathBuf::from(OsString::from_wide(&wide));
+        assert_eq!(win32_file_attributes(&metadata, &nul_path), 0);
     }
 }

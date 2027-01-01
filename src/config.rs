@@ -907,11 +907,32 @@ impl AppConfig {
     }
 }
 
+pub(crate) fn sanitize_log_message(msg: &str) -> std::borrow::Cow<'_, str> {
+    if !msg.chars().any(char::is_control) {
+        return std::borrow::Cow::Borrowed(msg);
+    }
+    use std::fmt::Write as _;
+    let mut sanitized = String::with_capacity(msg.len() + 8);
+    for ch in msg.chars() {
+        match ch {
+            '\n' => sanitized.push_str("\\n"),
+            '\r' => sanitized.push_str("\\r"),
+            '\t' => sanitized.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(sanitized, "\\u{{{:04x}}}", c as u32);
+            }
+            c => sanitized.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(sanitized)
+}
+
 pub fn log_msg(log: (bool, bool, bool), msg: &str) {
     if !log.0 {
         return;
     }
     use std::io::Write;
+    let msg = sanitize_log_message(msg);
     let mut stdout = std::io::stdout().lock();
     let _ = match (log.1, log.2) {
         (true, true) => {
@@ -931,6 +952,33 @@ pub fn log_msg(log: (bool, bool, bool), msg: &str) {
         }
         (false, _) => writeln!(stdout, "{msg}"),
     };
+}
+
+#[cfg(test)]
+mod log_sanitization_tests {
+    use std::borrow::Cow;
+
+    use super::sanitize_log_message;
+
+    #[test]
+    fn clean_messages_borrow_without_allocation() {
+        let input = "127.0.0.1:8080 requested /docs/报告.txt";
+        let sanitized = sanitize_log_message(input);
+        assert!(matches!(sanitized, Cow::Borrowed(_)));
+        assert_eq!(sanitized, input);
+    }
+
+    #[test]
+    fn escapes_crlf_ansi_escapes_and_unicode_control_characters() {
+        let forged = "127.0.0.1 deleted /a\r\n[2027-01-01 00:00:00] forged\t\x1b[31mRED\x07\x7f\u{0085}\u{009b}2J";
+        let sanitized = sanitize_log_message(forged);
+        assert!(matches!(sanitized, Cow::Owned(_)));
+        assert!(!sanitized.chars().any(char::is_control));
+        assert_eq!(
+            sanitized,
+            "127.0.0.1 deleted /a\\r\\n[2027-01-01 00:00:00] forged\\t\\u{001b}[31mRED\\u{0007}\\u{007f}\\u{0085}\\u{009b}2J"
+        );
+    }
 }
 
 #[cfg(test)]

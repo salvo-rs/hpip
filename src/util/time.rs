@@ -80,8 +80,25 @@ pub fn timestamp_millis(dt: OffsetDateTime) -> i64 {
     (dt.unix_timestamp_nanos() / 1_000_000) as i64
 }
 
-/// `clock_gettime(CLOCK_MONOTONIC)` in ns
+/// Monotonic process-relative timestamp in nanoseconds.
 pub fn precise_time_ns() -> u64 {
-    const ZERO: Instant = unsafe { std::mem::zeroed() };
-    (Instant::now() - ZERO).as_nanos() as u64
+    static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    EPOCH.elapsed().as_nanos() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn precise_time_ns_is_monotonic_and_advances() {
+        let first = precise_time_ns();
+        let second = precise_time_ns();
+        assert!(second >= first);
+        std::thread::sleep(Duration::from_millis(2));
+        let third = precise_time_ns();
+        assert!(third > second);
+    }
 }
