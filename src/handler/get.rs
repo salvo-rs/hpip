@@ -1585,7 +1585,7 @@ fn escape_listing_href(s: &str) -> std::borrow::Cow<'_, str> {
     let needs_escape = |b: u8| {
         matches!(
             b,
-            b'%' | b'#' | b'?' | b'[' | b']' | b'"' | b'<' | b'>' | 0x00..=0x1f | 0x7f
+            b'%' | b'&' | b'#' | b'?' | b'[' | b']' | b'"' | b'<' | b'>' | 0x00..=0x1f | 0x7f
         )
     };
     let replacements = s.bytes().filter(|&b| needs_escape(b)).count();
@@ -1803,7 +1803,11 @@ mod listing_budget_tests {
             rendered_rows
                 .contains("id=\"&lt;img src=x onerror=_alert(1)_&gt;&amp;&#x27;file.txt\"")
         );
-        assert!(rendered_rows.contains("%3Cimg src=x onerror=%22alert(1)%22%3E&'file.txt"));
+        assert!(rendered_rows.contains("%3Cimg src=x onerror=%22alert(1)%22%3E%26'file.txt"));
+        assert_eq!(
+            escape_listing_href("/dir&amp;sub/a&amp;b&copy;c.txt"),
+            "/dir%26amp;sub/a%26amp;b%26copy;c.txt"
+        );
     }
 
     #[test]

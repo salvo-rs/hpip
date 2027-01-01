@@ -87,7 +87,7 @@ async fn directory_listing_escapes_html_special_chars_and_computes_safe_parent_h
         "{outer_html}"
     );
     assert!(outer_html.contains("<tr id=\"..\"><td><a href=\"/\""));
-    assert!(outer_html.contains("href=\"/dir&'test/hello.txt\""));
+    assert!(outer_html.contains("href=\"/dir%26'test/hello.txt\""));
 
     let mut inner_resp = TestClient::get("http://localhost/dir%26%27test/child%26%27sub/")
         .send(&service)
@@ -98,8 +98,92 @@ async fn directory_listing_escapes_html_special_chars_and_computes_safe_parent_h
         inner_html
             .contains("<title>Directory listing — dir&amp;&#x27;test/child&amp;&#x27;sub/</title>")
     );
-    assert!(inner_html.contains("<tr id=\"..\"><td><a href=\"/dir&'test/\""));
-    assert!(inner_html.contains("href=\"/dir&'test/child&'sub/nested.txt\""));
+    assert!(inner_html.contains("<tr id=\"..\"><td><a href=\"/dir%26'test/\""));
+    assert!(inner_html.contains("href=\"/dir%26'test/child%26'sub/nested.txt\""));
+}
+
+#[tokio::test]
+async fn directory_listing_hrefs_roundtrip_literal_html_entity_filenames() {
+    fn decode_html_attr_entities(attr: &str) -> String {
+        attr.replace("&copy;", "\u{00a9}")
+            .replace("&#x27;", "'")
+            .replace("&#39;", "'")
+            .replace("&quot;", "\"")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+    }
+
+    fn extract_anchor_href<'a>(html: &'a str, visible_label: &str) -> &'a str {
+        let marker = format!(">{visible_label}</a>");
+        let end = html
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing anchor for {visible_label} in:\n{html}"));
+        let prefix = &html[..end];
+        let href_key = "href=\"";
+        let start = prefix
+            .rfind(href_key)
+            .expect("missing href attribute before anchor text")
+            + href_key.len();
+        let rest = &prefix[start..];
+        let quote_end = rest.find('"').expect("unterminated href quote");
+        &rest[..quote_end]
+    }
+
+    let fixture = TempFixture::new();
+    let entity_dir = fixture.path().join("dir&amp;sub");
+    let nested_dir = entity_dir.join("leaf");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    let entity_file = entity_dir.join("a&amp;b&copy;c.txt");
+    std::fs::write(&entity_file, b"literal entity payload").unwrap();
+
+    let service = Service::new(hpip::build_router(build_config(fixture.path(), &["-e"])));
+
+    let mut root_resp = TestClient::get("http://localhost/").send(&service).await;
+    assert_eq!(root_resp.status_code, Some(StatusCode::OK));
+    let root_html = root_resp.take_string().await.unwrap();
+    let raw_dir_href = extract_anchor_href(&root_html, "dir&amp;amp;sub/");
+    assert!(
+        !raw_dir_href.contains('&'),
+        "raw '&' leaked in directory href: {raw_dir_href}"
+    );
+    let browser_dir_href = decode_html_attr_entities(raw_dir_href);
+    assert_eq!(browser_dir_href, "/dir%26amp;sub");
+
+    let mut dir_resp = TestClient::get(format!("http://localhost{browser_dir_href}/"))
+        .send(&service)
+        .await;
+    assert_eq!(dir_resp.status_code, Some(StatusCode::OK));
+    let dir_html = dir_resp.take_string().await.unwrap();
+    let raw_file_href = extract_anchor_href(&dir_html, "a&amp;amp;b&amp;copy;c.txt");
+    assert!(
+        !raw_file_href.contains('&'),
+        "raw '&' leaked in file href: {raw_file_href}"
+    );
+    let browser_file_href = decode_html_attr_entities(raw_file_href);
+    assert_eq!(browser_file_href, "/dir%26amp;sub/a%26amp;b%26copy;c.txt");
+
+    let mut file_resp = TestClient::get(format!("http://localhost{browser_file_href}"))
+        .send(&service)
+        .await;
+    assert_eq!(file_resp.status_code, Some(StatusCode::OK));
+    assert_eq!(
+        file_resp.take_string().await.unwrap(),
+        "literal entity payload"
+    );
+
+    // Parent directory link inside /dir&amp;sub/leaf/ also percent-encodes '&'.
+    let mut nested_resp = TestClient::get("http://localhost/dir%26amp;sub/leaf/")
+        .send(&service)
+        .await;
+    assert_eq!(nested_resp.status_code, Some(StatusCode::OK));
+    let nested_html = nested_resp.take_string().await.unwrap();
+    let raw_parent_href = extract_anchor_href(&nested_html, "Parent directory");
+    assert!(!raw_parent_href.contains('&'), "{raw_parent_href}");
+    assert_eq!(
+        decode_html_attr_entities(raw_parent_href),
+        "/dir%26amp;sub/"
+    );
 }
 
 #[cfg(unix)]
