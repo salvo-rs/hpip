@@ -244,20 +244,31 @@ pub fn is_scriptable_mime(mime_type: &str) -> bool {
             .is_some_and(|suffix| suffix.as_str().eq_ignore_ascii_case("xml"))
 }
 
-/// Sandbox active document types served from disk when write mode is enabled,
-/// preventing uploaded HTML/SVG/XML documents from running scripts in the server origin.
+/// Set baseline `X-Content-Type-Options: nosniff` on served files and sandbox active
+/// document types when write mode is enabled, preventing uploaded HTML/SVG/XML documents
+/// from running scripts in the server origin.
 pub fn apply_hosted_file_security_headers(
     res: &mut salvo::Response,
     config: &crate::config::AppConfig,
     mime_type: &str,
 ) {
+    if !config.has_additional_header("x-content-type-options")
+        && !res
+            .headers()
+            .contains_key(salvo::http::header::X_CONTENT_TYPE_OPTIONS)
+    {
+        res.headers_mut().insert(
+            salvo::http::header::X_CONTENT_TYPE_OPTIONS,
+            salvo::http::HeaderValue::from_static("nosniff"),
+        );
+    }
     if config.writes_temp_dir.is_some()
         && is_scriptable_mime(mime_type)
         && !config.has_additional_header("content-security-policy")
     {
         res.headers_mut().insert(
             salvo::http::header::CONTENT_SECURITY_POLICY,
-            "sandbox".parse().unwrap(),
+            salvo::http::HeaderValue::from_static("sandbox"),
         );
     }
 }
