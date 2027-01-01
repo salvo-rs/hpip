@@ -43,6 +43,33 @@ fn html_response_elements_and_generated_templates_never_assume_valid_utf8_buffer
     assert!(rendered_listing.contains("row-\u{fffd}"));
 }
 
+#[test]
+fn decode_path_component_rejects_traversal_separators_nul_and_internal_names() {
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "%2e%2e",
+        "a/b",
+        "a%2fb",
+        "a\\b",
+        "a%5cb",
+        "a:b",
+        "a%00b",
+        ".hpip-upload-tmp",
+        ".HPIP-INTERNAL-state",
+    ] {
+        assert!(
+            decode_path_component(invalid).is_none(),
+            "expected {invalid:?} to be rejected"
+        );
+    }
+    assert_eq!(
+        decode_path_component("report%202027.txt").as_deref(),
+        Some("report 2027.txt")
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn decode_path_component_rejects_windows_reserved_devices_with_spaces_and_superscripts() {
