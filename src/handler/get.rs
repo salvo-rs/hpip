@@ -205,13 +205,20 @@ fn select_get_snapshot(req: &mut Request, config: &Arc<AppConfig>) -> GetSnapsho
 pub(super) fn redirect_index(req: &Request, res: &mut Response) {
     let uri = req.uri();
     let mut location = format!("{}/", uri.path());
+    if location.starts_with("//") || location.starts_with("/\\") {
+        location.insert_str(0, "/.");
+    }
     if let Some(query) = uri.query() {
         location.push('?');
         location.push_str(query);
     }
+    let Ok(header_value) = salvo::http::HeaderValue::from_str(&location) else {
+        res.status_code(StatusCode::BAD_REQUEST);
+        return;
+    };
     res.status_code(StatusCode::SEE_OTHER);
     res.headers_mut()
-        .insert("location", location.parse().unwrap());
+        .insert(salvo::http::header::LOCATION, header_value);
 }
 
 /// GET and HEAD select the same authorized default-index candidate.
@@ -1446,26 +1453,15 @@ fn handle_dir_listing(
     let parent_modified = (!is_root).then(|| file_time_modified_p(req_p.parent().unwrap_or(req_p)));
     let parent_f = |out: &mut Vec<u8>| {
         if !is_root {
-            let mut parentpath = relpath_escaped.as_bytes();
-            while parentpath.last() == Some(&b'/') {
-                parentpath = &parentpath[0..parentpath.len() - 1];
-            }
-            while parentpath.last() != Some(&b'/') {
-                parentpath = &parentpath[0..parentpath.len() - 1];
-            }
+            let parent_href = parent_directory_href(&relpath_escaped);
             let modified = parent_modified.unwrap();
             let _ = write!(
                 out,
-                "<tr id=\"..\"><td><a href=\"{}\" tabindex=\"-1\" class=\"back_arrow_icon\"></a></td> <td><a \
-                 href=\"{}\">Parent directory</a></td> <td><a href=\"{}\" tabindex=\"-1\"><time ms={}>{}</time></a></td> \
-                 <td><a href=\"{}\" tabindex=\"-1\">&nbsp;</a></td> <td><a href=\"{}\" tabindex=\"-1\">&nbsp;</a></td></tr>",
-                unsafe { std::str::from_utf8_unchecked(parentpath) },
-                unsafe { std::str::from_utf8_unchecked(parentpath) },
-                unsafe { std::str::from_utf8_unchecked(parentpath) },
+                "<tr id=\"..\"><td><a href=\"{parent_href}\" tabindex=\"-1\" class=\"back_arrow_icon\"></a></td> <td><a \
+                 href=\"{parent_href}\">Parent directory</a></td> <td><a href=\"{parent_href}\" tabindex=\"-1\"><time ms={}>{}</time></a></td> \
+                 <td><a href=\"{parent_href}\" tabindex=\"-1\">&nbsp;</a></td> <td><a href=\"{parent_href}\" tabindex=\"-1\">&nbsp;</a></td></tr>",
                 timestamp_millis(modified),
                 format_datetime(modified),
-                unsafe { std::str::from_utf8_unchecked(parentpath) },
-                unsafe { std::str::from_utf8_unchecked(parentpath) },
             );
         }
     };
@@ -1498,9 +1494,10 @@ fn handle_dir_listing(
         }
     };
     let list_f = |out: &mut Vec<u8>| out.extend_from_slice(&rows);
+    let display_path = format_listing_display_path(&normalized, is_root);
 
     let body = directory_listing_html(
-        &relpath_escaped[!is_root as usize..],
+        display_path.as_str(),
         if show_file_management_controls {
             concat!(
                 r#"<style>"#,
@@ -1582,6 +1579,33 @@ fn handle_dir_listing(
     } else {
         res.write_body(body.into_bytes()).ok();
     }
+}
+
+fn parent_directory_href(relpath_escaped: &str) -> &str {
+    let trimmed = relpath_escaped.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(idx) => &trimmed[..=idx],
+        None => "/",
+    }
+}
+
+fn format_listing_display_path(normalized: &str, is_root: bool) -> String {
+    let raw = &normalized[!is_root as usize..];
+    let mut escaped = String::with_capacity(raw.len() + usize::from(!is_root) + 8);
+    for ch in raw.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#x27;"),
+            _ => escaped.push(ch),
+        }
+    }
+    if !is_root {
+        escaped.push('/');
+    }
+    escaped
 }
 
 struct ListingEntry {
@@ -1698,6 +1722,26 @@ mod listing_budget_tests {
 
     use super::*;
     use crate::test_support::{TestDir, config};
+
+    #[test]
+    fn listing_display_path_escapes_html_and_parent_href_slices_safely() {
+        assert_eq!(format_listing_display_path("/", true), "/");
+        assert_eq!(format_listing_display_path("/folder", false), "folder/");
+        assert_eq!(format_listing_display_path("/a/b", false), "a/b/");
+        assert_eq!(
+            format_listing_display_path(
+                "/<script>alert('xss')</script>/\" onload=\"alert(1)&foo",
+                false,
+            ),
+            "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;/&quot; onload=&quot;alert(1)&amp;foo/"
+        );
+
+        assert_eq!(parent_directory_href("/"), "/");
+        assert_eq!(parent_directory_href("/a/"), "/");
+        assert_eq!(parent_directory_href("/a/b/"), "/a/");
+        assert_eq!(parent_directory_href("/a/b/c/"), "/a/b/");
+        assert_eq!(parent_directory_href("/a%2520b/child/"), "/a%2520b/");
+    }
 
     #[test]
     fn listing_rows_use_only_snapshot_data_after_namespace_changes() {
