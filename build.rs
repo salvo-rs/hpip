@@ -166,7 +166,8 @@ fn htmls() {
             &mut out,
             r#"
     ret.shrink_to_fit();
-    unsafe {{ String::from_utf8_unchecked(ret) }}
+    String::from_utf8(ret)
+        .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned())
 }}"#
         )
         .unwrap();

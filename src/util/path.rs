@@ -47,19 +47,42 @@ pub fn decode_path_component(component: &str) -> Option<Cow<'_, str>> {
     }
     #[cfg(windows)]
     {
-        if decoded.ends_with(['.', ' ']) {
-            return None;
-        }
-        let basename = decoded.split('.').next()?.to_ascii_uppercase();
-        if matches!(basename.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || (basename.len() == 4
-                && (basename.starts_with("COM") || basename.starts_with("LPT"))
-                && matches!(basename.as_bytes()[3], b'1'..=b'9'))
-        {
+        if decoded.ends_with(['.', ' ']) || is_windows_reserved_device_name(&decoded) {
             return None;
         }
     }
     Some(decoded)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_reserved_device_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.']);
+    let numbered = stem.get(..3).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
+    }) && matches!(
+        stem.get(3..),
+        Some(
+            "1" | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00b9}"
+                | "\u{00b2}"
+                | "\u{00b3}"
+        )
+    );
+    numbered
+        || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+            .iter()
+            .any(|name| stem.eq_ignore_ascii_case(name))
 }
 
 /// Return the same decoded components used by filesystem resolution.
@@ -359,13 +382,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn windows_reserved_device_classifier_rejects_trimmed_stems_console_handles_and_superscripts() {
+        for reserved in [
+            "CON",
+            "con .txt",
+            "CON   .tar.gz",
+            "PRN .log",
+            "aux.txt",
+            "NUL",
+            "conin$",
+            "CONIN$.txt",
+            "conout$ .log",
+            "COM1.log",
+            "LPT9",
+            "COM\u{00b9}.txt",
+            "com\u{00b2}",
+            "LPT\u{00b3} .txt",
+        ] {
+            assert!(
+                is_windows_reserved_device_name(reserved),
+                "expected reserved device match for {reserved:?}"
+            );
+        }
+        for allowed in [
+            "CONSOLE.txt",
+            "COM0",
+            "COM10",
+            "LPT0.txt",
+            ".gitignore",
+            "ordinary.txt",
+            "文件.txt",
+        ] {
+            assert!(
+                !is_windows_reserved_device_name(allowed),
+                "unexpected reserved device match for {allowed:?}"
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn rejects_windows_device_names_and_trimmed_aliases() {
         for component in [
             "NUL",
             "aux.txt",
+            "CON%20.txt",
+            "CON .txt",
+            "conin$",
+            "CONOUT$.log",
             "COM1.log",
+            "COM\u{00b9}.txt",
+            "COM%C2%B2.txt",
+            "lpt\u{00b3}.log",
             "LPT9",
             "private.",
             "private%20",
