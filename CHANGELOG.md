@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Escape HTML directory-listing paths, row identifiers, and `&`/control/angle-bracket characters in listing links, prevent `//` and `/\` open redirects on directory normalization, and attach `X-Content-Type-Options: nosniff` to served file responses. (#170)
+- Remove remaining `unsafe` UTF-8 and zero-initialized `Instant` code paths, sanitize control characters in logged values, and tighten Windows device-name, alternate-data-stream, and trailing dot/space path checks. (#169)
+
 ## 0.3.0
 
 - Require Rust 1.100 or newer.
